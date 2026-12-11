@@ -72,7 +72,8 @@ export function SpecEditor({
   versions: VersionInfo[];
   clusters: ClusterInfo[];
   refs: Record<string, CitedRef>;
-  job: { status: string; error: string | null; section: string | null } | null;
+  /** `partial`: the document so far while the worker writes it (streamed), else null. */
+  job: { status: string; error: string | null; section: string | null; partial: string | null } | null;
   /** Another of the board's documents is being written (one at a time per board). */
   busyElsewhere: string | null;
 }) {
@@ -85,12 +86,15 @@ export function SpecEditor({
   const reader = useRef<HTMLElement>(null);
 
   const running = job?.status === "pending" || job?.status === "running";
+  // While the model writes, the page shows what it has written so far (read-only).
+  const streaming = running ? (job?.partial ?? null) : null;
+  const shown = streaming ?? text;
   const dirty = text !== saved;
   const isLatest = !version || version.version === versions[0]?.version;
-  const preview = useMemo(() => withSwatches(linkCitations(text, refs)), [text, refs]);
+  const preview = useMemo(() => withSwatches(linkCitations(shown, refs)), [shown, refs]);
   // Images the page may load: this board's references (their thumbnails and public sources).
   const knownImages = useMemo(() => new Set(Object.values(refs).flatMap((r) => [r.thumb, r.url]).filter(Boolean)), [refs]);
-  const headings = useMemo(() => specHeadings(text), [text]);
+  const headings = useMemo(() => specHeadings(shown), [shown]);
   const canRewrite = !pending && !running && !dirty && isLatest && versions.length > 0;
   const rewriteBlocked = dirty
     ? "Save your edits first: the rewrite builds on the saved version"
@@ -114,7 +118,9 @@ export function SpecEditor({
       }
     });
   const scopeId = scope?.id;
-  const generate = (clusterIds: string[]) => run(() => generateSpec(boardId, clusterIds, scopeId), "Queued: the page updates when it's ready.");
+  // Regenerate (a version exists) asks for a new take: no cached model answers.
+  const generate = (clusterIds: string[]) =>
+    run(() => generateSpec(boardId, clusterIds, scopeId, versions.length > 0), "Queued: the page updates when it's ready.");
   const rewrite = (key: SpecSectionKey) => run(() => regenerateSection(boardId, key, scopeId), `Rewriting “${SECTION_TITLE[key]}”…`);
   const openScope = (clusterId: string) => router.push(clusterId ? `${pathname}?c=${clusterId}` : pathname);
 
@@ -191,7 +197,7 @@ export function SpecEditor({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {(running || busyElsewhere) && <AutoRefresh intervalMs={4000} />}
+      {(running || busyElsewhere) && <AutoRefresh intervalMs={streaming ? 2500 : 4000} />}
 
       <SiteHeader
         context={
@@ -283,6 +289,7 @@ export function SpecEditor({
 
       <Banner
         running={running}
+        streaming={streaming !== null}
         section={job?.section ?? null}
         referenceCount={referenceCount}
         failed={job?.status === "failed" ? job.error : null}
@@ -335,7 +342,7 @@ export function SpecEditor({
           <div className={`grid min-h-0 flex-1 ${view === "split" ? "md:grid-cols-2" : "grid-cols-1"}`}>
             {view !== "preview" && (
               <textarea
-                value={text}
+                value={shown}
                 onChange={(e) => setText(e.target.value)}
                 readOnly={running}
                 spellCheck={false}
@@ -397,6 +404,7 @@ function Citation({ cited: r }: { cited: CitedRef }) {
 
 function Banner({
   running,
+  streaming,
   section,
   referenceCount,
   failed,
@@ -408,6 +416,7 @@ function Banner({
   onDiscard,
 }: {
   running: boolean;
+  streaming: boolean;
   section: string | null;
   referenceCount: number;
   failed: string | null;
@@ -425,7 +434,11 @@ function Banner({
     body = (
       <>
         <span aria-hidden className="spec-pulse" />
-        {what}… this can take a few minutes on the free AI tier. The page updates when it&apos;s done.
+        {streaming ? (
+          <>{what}… you can read it as it&apos;s written; the finished version replaces it.</>
+        ) : (
+          <>{what}… this can take a few minutes on the free AI tier. The page updates when it&apos;s done.</>
+        )}
       </>
     );
   } else if (busyElsewhere) {

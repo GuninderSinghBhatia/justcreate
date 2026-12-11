@@ -8,22 +8,26 @@ built in code from the citations, and unknown citations are stripped, so links n
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import logging
 import re
+import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from typing import Callable
 
 import numpy as np
 from PIL import Image
 from pydantic import BaseModel, Field, create_model
 from sklearn.cluster import KMeans
 
+from . import cache
 from .config import Settings
 from .db import Supabase, in_list, owned_path
-from .llm import UNTRUSTED_RULE, Route, prompt_budget, routes, structured, untrusted
+from .llm import THINK, UNTRUSTED_RULE, Route, prompt_budget, routes, structured, untrusted
 from .palette import to_hex
 from .styles import STYLES
 
@@ -143,13 +147,28 @@ class Board:
 
 # ---------- job entry ----------
 
+Progress = Callable[[str], None]  # gets the document written so far, as it grows
+
+
 def run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str, params: dict,
-                 job_id: str | None = None) -> None:
+                 job_id: str | None = None, progress: Progress | None = None) -> None:
     """`params`: cluster_id (this cluster's own design.md) or cluster_ids (a board design.md focused on
-    those clusters), and section (rewrite one section of the latest version).
+    those clusters), section (rewrite one section of the latest version), fresh (Regenerate: don't
+    reuse cached model answers; a section rewrite is always fresh).
+
+    `progress` gets the partial document while the model writes it (streamed from the HF endpoint;
+    batch by batch on Groq).
 
     Idempotent per job: a version saved by an earlier attempt of the same job (which then failed
     to record "done", or was reclaimed) is kept, and no second one is written."""
+    # Fresh answers, but the job's own retries reuse what its earlier attempts got (same salt).
+    fresh = cache.fresh(job_id or uuid.uuid4().hex) if params.get("fresh") or params.get("section") else contextlib.nullcontext()
+    with fresh:
+        _run_spec_job(settings, db, user_id, board_id, params, job_id, progress)
+
+
+def _run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str, params: dict,
+                  job_id: str | None, progress: Progress | None) -> None:
     if job_id and db.select("design_specs", {"board_id": f"eq.{board_id}", "sources->>job_id": f"eq.{job_id}",
                                              "select": "version", "limit": "1"}):
         log.info("spec job %s already saved its version; not writing another", job_id)
@@ -164,13 +183,13 @@ def run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str, 
         if not current:
             section = None  # nothing to patch yet: generate the whole document
     if section:
-        body, model, reason = _with_fallback(settings, lambda r: regenerate_section(settings, board, current["markdown"], section, r))
+        body, model, reason = _with_fallback(settings, lambda r: regenerate_section(settings, board, current["markdown"], section, r, progress))
         if body is None:
             raise RuntimeError(f"couldn't rewrite the section: {reason}")
         markdown = replace_section(current["markdown"], TITLE[section], clean_body(body, board, TITLE[section]))
         kind, extra = "section", {"section": section}
     else:
-        sections, model, reason = _with_fallback(settings, lambda r: generate_sections(settings, db, board, r))
+        sections, model, reason = _with_fallback(settings, lambda r: generate_sections(settings, db, board, r, progress))
         if sections is None:
             sections, model, kind = draft_sections(board), "draft-v1", "draft"
             extra = {"fallback_reason": reason}
@@ -355,10 +374,11 @@ def _reference_line(board: Board, ref_id: str) -> str:
 
 # ---------- LLM steps ----------
 
-def generate_sections(settings: Settings, db: Supabase, board: Board, route: Route) -> dict[str, str]:
+def generate_sections(settings: Settings, db: Supabase, board: Board, route: Route,
+                      progress: Progress | None = None) -> dict[str, str]:
     agg = aggregate(board)
     if route.provider == "groq":
-        return generate_in_batches(settings, board, agg, route)
+        return generate_in_batches(settings, board, agg, route, progress)
     budget = prompt_budget(settings, route.provider)
     briefs = ""
     if len(board.groups) > 1:  # map: one brief per cluster
@@ -376,11 +396,47 @@ def generate_sections(settings: Settings, db: Supabase, board: Board, route: Rou
         f"The attached images are key references: {', '.join(f'[ref:{board.short[r]}]' for r in key_images(board))}.\n"
         "Write every section of design.md."
     )
-    result = structured(settings, "spec", SYSTEM, prompt, SpecSections, images=load_images(db, board), route=route)
+    on_text = (lambda raw: progress(partial_document(board, partial_fields(raw, list(TITLE))))) if progress else None
+    result = structured(settings, "spec", SYSTEM, prompt, SpecSections, images=load_images(db, board), route=route, on_text=on_text)
     return result.model_dump()
 
 
-def generate_in_batches(settings: Settings, board: Board, agg: dict, route: Route) -> dict[str, str]:
+def partial_document(board: Board, sections: dict[str, str]) -> str:
+    """What the page shows while the document is written: the sections so far, cleaned like the final ones."""
+    return assemble(board, {k: clean_body(v, board, TITLE[k]) for k, v in sections.items()})
+
+
+def partial_fields(raw: str, keys: list[str]) -> dict[str, str]:
+    """The string fields of a JSON object that is still being streamed: each key's value so far
+    (an unfinished string is cut at its last complete character). Keys not reached yet are left out."""
+    text = THINK.sub("", raw)
+    out: dict[str, str] = {}
+    for key in keys:
+        start = re.search(r'"%s"\s*:\s*"' % re.escape(key), text)
+        if not start:
+            continue
+        i = end = start.end()
+        escaped = False
+        while end < len(text):
+            ch = text[end]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                break
+            end += 1
+        segment = text[i:end - 1 if escaped else end]  # a lone trailing backslash: its escape hasn't arrived
+        segment = re.sub(r"\\u[0-9a-fA-F]{0,3}$", "", segment)  # nor has all of a \uXXXX
+        try:
+            out[key] = json.loads(f'"{segment}"')
+        except ValueError:
+            continue
+    return out
+
+
+def generate_in_batches(settings: Settings, board: Board, agg: dict, route: Route,
+                        progress: Progress | None = None) -> dict[str, str]:
     """The whole document in SECTION_BATCHES calls, each prompt trimmed to fit one request."""
     head = board_header(board, agg)
     out: dict[str, str] = {}
@@ -393,6 +449,8 @@ def generate_in_batches(settings: Settings, board: Board, agg: dict, route: Rout
         prompt = f"{head}\nReferences:\n{reference_lines(board, budget=room)}\n{earlier}{ask}"
         schema = _section_model(keys, f"DesignSpecPart{n}")
         out.update(_twice(lambda: structured(settings, "spec", SYSTEM, prompt, schema, route=route, max_tokens=out_tokens)).model_dump())
+        if progress and n < len(SECTION_BATCHES):  # Groq doesn't stream structured output: a batch at a time
+            progress(partial_document(board, out))
     return out
 
 
@@ -421,7 +479,8 @@ def _room(out_tokens: int, *fixed: str) -> int:
     return max(1200, int((GROQ_REQUEST_TOKENS - used) * CHARS_PER_TOKEN))
 
 
-def regenerate_section(settings: Settings, board: Board, current_markdown: str, section: str, route: Route) -> str:
+def regenerate_section(settings: Settings, board: Board, current_markdown: str, section: str, route: Route,
+                       progress: Progress | None = None) -> str:
     key, title, hint = next(s for s in SECTIONS if s[0] == section)
     agg = json.dumps(aggregate(board), separators=(',', ':'))
     ask = f"Rewrite only the section “{title}”. {hint}"
@@ -439,7 +498,12 @@ def regenerate_section(settings: Settings, board: Board, current_markdown: str, 
         f"References:\n{refs}\n\n"
         f"Current design.md (the user may have edited it — stay consistent with it):\n{current}\n\n{ask}"
     )
-    return _twice(lambda: structured(settings, "spec", SYSTEM, prompt, SectionText, route=route, max_tokens=out_tokens)).markdown
+    on_text = None
+    if progress:  # the current document, with this section being rewritten in place
+        on_text = lambda raw: progress(replace_section(  # noqa: E731
+            current_markdown, title, clean_body(partial_fields(raw, ["markdown"]).get("markdown", ""), board, title)))
+    return _twice(lambda: structured(settings, "spec", SYSTEM, prompt, SectionText, route=route, max_tokens=out_tokens,
+                                     on_text=on_text)).markdown
 
 
 def key_images(board: Board) -> list[str]:

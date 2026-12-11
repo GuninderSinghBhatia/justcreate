@@ -36,7 +36,7 @@ export default async function SpecPage({ searchParams }: PageProps<"/board/spec"
     supabase.from("board_items").select("reference:references(id, title, source_url, page_url, thumbnail_path)").eq("board_id", id),
     supabase
       .from("jobs")
-      .select("status, error, params, updated_at")
+      .select("status, error, params, partial, updated_at")
       .eq("board_id", id)
       .eq("kind", "spec")
       .order("created_at", { ascending: false })
@@ -102,7 +102,16 @@ export default async function SpecPage({ searchParams }: PageProps<"/board/spec"
         versions={versions.map((s) => ({ version: s.version, kind: s.kind, createdAt: s.created_at }))}
         clusters={clusterList}
         refs={refs}
-        job={job && jobScope === scopeId ? { status: job.status, error: job.error, section: (job.params as { section?: string })?.section ?? null } : null}
+        job={
+          job && jobScope === scopeId
+            ? {
+                status: job.status,
+                error: job.error,
+                section: (job.params as { section?: string })?.section ?? null,
+                partial: jobOpen ? ((job.partial as string | null) ?? null) : null,
+              }
+            : null
+        }
         busyElsewhere={
           jobOpen && jobScope !== scopeId
             ? jobScope

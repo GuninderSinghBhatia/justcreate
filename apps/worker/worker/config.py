@@ -82,6 +82,9 @@ class Settings:
     worker_concurrency: int = 2  # jobs run at once
     # provider → most calls in flight at once; from <PROVIDER>_CONCURRENCY, else LLM_CONCURRENCY. 0 = no limit.
     llm_concurrency: dict[str, int] = field(default_factory=dict)
+    # Response cache (worker/cache.py). None (the default here, so tests run uncached) = off.
+    llm_cache_path: str | None = None
+    llm_cache_ttl_days: float = 30.0  # 0 = off
 
     @property
     def hf_ready(self) -> bool:
@@ -151,5 +154,7 @@ def load_settings() -> Settings:
         job_db_path=env.get("JOB_DB_PATH") or str(Path.home() / "JustCreate" / "jobs.db"),
         queue_max_pending=int(env.get("QUEUE_MAX_PENDING", "200")),
         worker_concurrency=max(1, int(env.get("WORKER_CONCURRENCY", "2"))),
+        llm_cache_path=env.get("LLM_CACHE_PATH") or str(Path.home() / "JustCreate" / "llm_cache.db"),
+        llm_cache_ttl_days=float(env.get("LLM_CACHE_TTL_DAYS", "30")),
         llm_concurrency={p: int(env.get(f"{p.upper()}_CONCURRENCY") or env.get("LLM_CONCURRENCY") or "2") for p in PROVIDERS},
     )

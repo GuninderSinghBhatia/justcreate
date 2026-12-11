@@ -15,14 +15,20 @@ import { generationsThisMonth } from "@/lib/usage";
  * the secret key, so RLS doesn't stand in the way there.
  */
 
-/** Queues a full design.md: the board's (optionally focused on chosen clusters), or one cluster's. */
-export async function generateSpec(boardId: string, clusterIds: string[], clusterId?: string) {
+/**
+ * Queues a full design.md: the board's (optionally focused on chosen clusters), or one cluster's.
+ * `fresh` (Regenerate): the worker doesn't reuse cached model answers, so the user gets a new take.
+ */
+export async function generateSpec(boardId: string, clusterIds: string[], clusterId?: string, fresh = false) {
   return userFacing(async () => {
     const { supabase } = await requireUser();
     await ownBoard(supabase, boardId);
     if (clusterId) await ownCluster(supabase, boardId, clusterId);
     const focus = Array.isArray(clusterIds) ? clusterIds.filter((id) => typeof id === "string").slice(0, 50) : [];
-    const result = await queueSpec(boardId, clusterId ? { cluster_id: clusterId } : { cluster_ids: focus });
+    const result = await queueSpec(boardId, {
+      ...(clusterId ? { cluster_id: clusterId } : { cluster_ids: focus }),
+      ...(fresh === true ? { fresh: true } : {}),
+    });
     // Only once the job is really queued: a refused request leaves the cluster as it was.
     if (clusterId) await keepCluster(supabase, clusterId);
     return result;

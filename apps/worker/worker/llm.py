@@ -13,13 +13,13 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import Callable, TypeVar
 
 import httpx
 from PIL import Image
 from pydantic import BaseModel, ValidationError
 
-from . import reliability
+from . import cache, reliability
 from .config import Settings
 
 log = logging.getLogger(__name__)
@@ -84,17 +84,28 @@ def prompt_budget(settings: Settings, provider: str | None = None) -> int:
 
 
 def structured(settings: Settings, task: str, system: str, text: str, schema: type[T],
-               images: list[Image.Image] | None = None, route: Route | None = None, max_tokens: int | None = None) -> T:
+               images: list[Image.Image] | None = None, route: Route | None = None, max_tokens: int | None = None,
+               on_text: Callable[[str], None] | None = None) -> T:
     """With `route`, exactly that provider/model (the caller handles fallback). Without, every
-    route for the task in turn: the last failure is raised."""
+    route for the task in turn: the last failure is raised.
+
+    A stored answer for the same route and inputs is returned without a call (worker/cache.py).
+    `on_text`: the HF endpoint streams its reply (SSE), and this gets the raw text so far as it
+    grows; other providers answer in one piece, and it isn't called."""
     chain = [route] if route else routes(settings, task)
     if not chain:
         raise RuntimeError("no LLM provider configured")
     for n, r in enumerate(chain):
+        cache_key = cache.key(r.provider, r.model, task, system, text, schema, images, max_tokens)
+        if (hit := cache.get(settings, cache_key, schema)) is not None:
+            log.info("%s answer for %s from the cache", task, r.model)
+            return hit
         try:
-            return reliability.call(settings, r.provider,
-                                    lambda r=r: _call(settings, r, task, system, text, schema, images, max_tokens),
-                                    tokens=estimate_tokens(task, system, text, images, max_tokens))
+            result = reliability.call(settings, r.provider,
+                                      lambda r=r: _call(settings, r, task, system, text, schema, images, max_tokens, on_text),
+                                      tokens=estimate_tokens(task, system, text, images, max_tokens))
+            cache.put(settings, cache_key, r.provider, r.model, result)
+            return result
         except Exception as err:  # noqa: BLE001 - outage / bad answer: the next provider may manage
             if n == len(chain) - 1:
                 raise
@@ -113,7 +124,7 @@ def timeout(settings: Settings) -> httpx.Timeout:
 
 
 def _call(settings: Settings, route: Route, task: str, system: str, text: str, schema: type[T],
-          images: list[Image.Image] | None, max_tokens: int | None) -> T:
+          images: list[Image.Image] | None, max_tokens: int | None, on_text: Callable[[str], None] | None = None) -> T:
     provider, model = route.provider, route.model
     if provider == "groq":
         # Only the vision model takes images; smaller images keep Groq's per-minute token budget.
@@ -121,7 +132,7 @@ def _call(settings: Settings, route: Route, task: str, system: str, text: str, s
         return _groq(settings, model, task, system, text, schema, jpegs, max_tokens)
     if provider == "hf":
         jpegs = [_jpeg(i) for i in images or []] if settings.hf_images else []
-        return _hf(settings, model, task, system, text, schema, jpegs, max_tokens)
+        return _hf(settings, model, task, system, text, schema, jpegs, max_tokens, on_text)
     jpegs = [_jpeg(i) for i in images or []]
     if provider == "anthropic":
         return _claude(settings, model, task, system, text, schema, jpegs)
@@ -147,7 +158,7 @@ class HFError(RuntimeError):
 
 
 def _hf(settings: Settings, model: str, task: str, system: str, text: str, schema: type[T], jpegs: list[bytes],
-        max_tokens: int | None = None) -> T:
+        max_tokens: int | None = None, on_text: Callable[[str], None] | None = None) -> T:
     """JSON-schema mode first. An endpoint that doesn't support it (400/422 naming the response
     format) is remembered for the process, and the schema goes into the prompt instead; a reply
     that doesn't parse there is asked for once more."""
@@ -160,12 +171,12 @@ def _hf(settings: Settings, model: str, task: str, system: str, text: str, schem
             if _hf_schema_mode is not False:
                 out = _hf_post(settings, model, system, text, jpegs, max_tokens, {
                     "type": "json_schema", "json_schema": {"name": schema.__name__, "schema": schema_json, "strict": True},
-                }, ask)
+                }, ask, on_text)
                 _hf_schema_mode = True
             else:
                 prompted = (f"{system}\n\nReply with one JSON object and nothing else (no prose, no code fence), "
                             f"matching this JSON schema:\n{json.dumps(schema_json, separators=(',', ':'))}")
-                out = _hf_post(settings, model, prompted, text, jpegs, max_tokens, None, ask)
+                out = _hf_post(settings, model, prompted, text, jpegs, max_tokens, None, ask, on_text)
             return schema.model_validate_json(_json_text(out))
         except HFError as err:
             unsupported = err.status in (400, 422) and _hf_schema_mode is None and any(
@@ -174,7 +185,7 @@ def _hf(settings: Settings, model: str, task: str, system: str, text: str, schem
                 raise
             log.info("HF endpoint doesn't support JSON-schema output; putting the schema in the prompt")
             _hf_schema_mode = False
-            return _hf(settings, model, task, system, text, schema, jpegs, max_tokens)
+            return _hf(settings, model, task, system, text, schema, jpegs, max_tokens, on_text)
         except ValidationError as err:
             last = err
             log.warning("HF reply didn't match the schema, asking once more: %s", str(err)[:200])
@@ -183,8 +194,9 @@ def _hf(settings: Settings, model: str, task: str, system: str, text: str, schem
 
 
 def _hf_post(settings: Settings, model: str, system: str, text: str, jpegs: list[bytes], max_tokens: int,
-             response_format: dict | None, ask: int = 0) -> str:
-    """`ask`: 1 when asking again after a reply that didn't parse; a new request, so a new key."""
+             response_format: dict | None, ask: int = 0, on_text: Callable[[str], None] | None = None) -> str:
+    """`ask`: 1 when asking again after a reply that didn't parse; a new request, so a new key.
+    With `on_text` the reply is streamed (SSE) and reported as it grows."""
     client = _hf_http(settings)
     content: str | list[dict] = text
     if jpegs:
@@ -202,14 +214,58 @@ def _hf_post(settings: Settings, model: str, system: str, text: str, jpegs: list
         body["response_format"] = response_format
     # Same job + same request → same key on every retry (see reliability.idempotency_key).
     key = reliability.idempotency_key("hf", model, system, text, json.dumps(response_format or {}, sort_keys=True), str(ask))
-    response = client.post(f"{settings.hf_base_url}/chat/completions", json=body,
-                           headers={"Authorization": f"Bearer {settings.hf_api_key}", "Idempotency-Key": key})
+    headers = {"Authorization": f"Bearer {settings.hf_api_key}", "Idempotency-Key": key}
+    if on_text:
+        return _hf_stream(client, f"{settings.hf_base_url}/chat/completions", {**body, "stream": True}, headers, model, on_text)
+    response = client.post(f"{settings.hf_base_url}/chat/completions", json=body, headers=headers)
     if response.status_code >= 400:
         raise HFError(response.status_code, response.text, response.headers.get("retry-after"))
     choice = (response.json().get("choices") or [{}])[0]
     out = (choice.get("message") or {}).get("content")
     if not out:
         raise RuntimeError(f"HF model returned no output ({model}, finish={choice.get('finish_reason')})")
+    return out
+
+
+def _hf_stream(client: httpx.Client, url: str, body: dict, headers: dict, model: str,
+               on_text: Callable[[str], None]) -> str:
+    """Server-sent events: `data: {chunk}` lines, each with `choices[0].delta.content`, ending with
+    `data: [DONE]`. A stream that stops before a finish_reason or [DONE] (the connection dropped,
+    the endpoint restarted) raises a transport error, which reliability.call retries."""
+    parts: list[str] = []
+    finish = None
+    done = False
+    with client.stream("POST", url, json=body, headers={**headers, "Accept": "text/event-stream"}) as response:
+        if response.status_code >= 400:
+            raise HFError(response.status_code, response.read().decode("utf-8", "replace"), response.headers.get("retry-after"))
+        for line in response.iter_lines():
+            if not line.startswith("data:"):
+                continue  # blank separators, `event:` / `id:` fields, `: keep-alive` comments
+            data = line[5:].strip()
+            if data == "[DONE]":
+                done = True
+                break
+            try:
+                chunk = json.loads(data)
+            except ValueError:
+                log.warning("HF stream: skipped a line that isn't JSON: %s", data[:120])
+                continue
+            if chunk.get("error"):
+                raise HFError(500, json.dumps(chunk["error"])[:300])
+            choice = (chunk.get("choices") or [{}])[0]
+            delta = (choice.get("delta") or {}).get("content")
+            if delta:
+                parts.append(delta)
+                try:
+                    on_text("".join(parts))
+                except Exception:  # noqa: BLE001 - showing progress must never break the call
+                    log.exception("stream progress callback failed")
+            finish = choice.get("finish_reason") or finish
+    if not done and not finish:
+        raise httpx.RemoteProtocolError("HF stream ended before the reply was complete")
+    out = "".join(parts)
+    if not out:
+        raise RuntimeError(f"HF model returned no output ({model}, finish={finish})")
     return out
 
 

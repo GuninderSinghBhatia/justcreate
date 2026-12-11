@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 
+from . import cache
 from .config import load_settings
 from .db import Supabase
 from .jobs import Worker
@@ -41,7 +42,7 @@ def serve() -> None:
     @app.get("/health")
     def health() -> dict:
         return {"ok": True, "provider": settings.provider, "analysis_model": settings.analysis_model_name,
-                "text_provider": settings.provider_for("spec")}
+                "text_provider": settings.provider_for("spec"), "llm_cache": cache.stats}
 
     @app.post("/wake")
     def wake_up() -> dict:
@@ -75,6 +76,8 @@ def serve() -> None:
             wake.wait(settings.poll_seconds)
             wake.clear()
 
+    if purged := cache.purge(settings):
+        log.info("LLM cache: dropped %d expired answers", purged)
     threading.Thread(target=loop, daemon=True, name="jobs").start()
     if settings.provider_for("spec") == "hf":
         # A scaled-to-zero endpoint takes minutes to wake: start that now, not on the first design.md.

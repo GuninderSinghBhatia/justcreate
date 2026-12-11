@@ -30,6 +30,7 @@ THUMB_MAX = 640
 THUMB_SKIP_BYTES = 150_000  # files this small are already fine as card images
 FIRST_CLUSTER_AT = 6  # a board gets its first clustering once this many references are analysed
 _style_matrix: tuple[str, np.ndarray] | None = None  # (CLIP version, style prompt embeddings), built once
+PROGRESS_SECONDS = 1.5  # a streaming design.md is written to its job row at most this often
 HEARTBEAT_SECONDS = 120  # a running job touches its row this often; the queue reclaims rows quiet for 10 min
 REQUEUE_BACKOFF = timedelta(days=1)  # a fallback-tagged reference gets another analysis at most this often
 Image.MAX_IMAGE_PIXELS = 60_000_000  # bigger images (≈ 8000×7500) raise on decode instead of exhausting memory
@@ -94,8 +95,28 @@ class Worker:
 
     def _finish(self, job: dict, values: dict) -> None:
         """Records a job's outcome, only while the row is still this run's: if the job was reclaimed
-        meanwhile (it looked abandoned), the newer run owns the row."""
+        meanwhile (it looked abandoned), the newer run owns the row. Clears the partial output it
+        showed (only if it wrote one: a database without migration 0010 still records outcomes)."""
+        if job.get("_partial"):
+            values = {**values, "partial": None}
         self.queue.finish(job, values)
+
+    def _progress(self, job: dict, clock=time.monotonic):
+        """A callback that writes the job's output so far, at most every PROGRESS_SECONDS."""
+        last = [float("-inf")]
+
+        def report(partial: str) -> None:
+            now = clock()
+            if now - last[0] < PROGRESS_SECONDS:
+                return
+            last[0] = now
+            try:
+                self.queue.progress(job, partial)
+                job["_partial"] = True
+            except Exception as err:  # noqa: BLE001 - progress is a nicety: the job carries on
+                log.warning("progress for job %s not saved: %s", job["id"], str(err)[:200])
+
+        return report
 
     def _run(self, job: dict) -> None:
         stop = threading.Event()
@@ -123,7 +144,8 @@ class Worker:
                 self.cluster(job["user_id"], job["board_id"])
             elif job["kind"] == "spec":
                 self._wait_for_analyses(job["board_id"])
-                run_spec_job(self.settings, self.db, job["user_id"], job["board_id"], job.get("params") or {}, job["id"])
+                run_spec_job(self.settings, self.db, job["user_id"], job["board_id"], job.get("params") or {}, job["id"],
+                             progress=self._progress(job))
             self._finish(job, {"status": "done", "error": None})
             log.info("job %s %s done", job["kind"], job["id"])
         except Defer as wait:

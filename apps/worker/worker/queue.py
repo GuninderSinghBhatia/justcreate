@@ -53,6 +53,7 @@ class JobQueue(Protocol):
     def claim(self) -> dict | None: ...
     def touch(self, job: dict) -> None: ...
     def finish(self, job: dict, values: dict) -> None: ...
+    def progress(self, job: dict, partial: str) -> None: ...
     def enqueue(self, user_id: str, kind: str, *, reference_id: str | None = None, board_id: str | None = None,
                 params: dict | None = None, priority: int = PRIORITY_NORMAL) -> str: ...
     def accepting(self, priority: int = PRIORITY_NORMAL) -> bool: ...
@@ -101,6 +102,10 @@ class SupabaseQueue:
 
     def touch(self, job: dict) -> None:
         self.db.update("jobs", self._match(job), {"updated_at": _ts(_now())})
+
+    def progress(self, job: dict, partial: str) -> None:
+        """The output so far (a design.md being written), for the page to show. Counts as a heartbeat."""
+        self.finish(job, {"partial": partial})
 
     def finish(self, job: dict, values: dict) -> None:
         self.db.update("jobs", self._match(job), {**values, "updated_at": _ts(_now())})
@@ -167,7 +172,7 @@ class SupabaseQueue:
 
 # ---------- SQLite ----------
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA = """
 create table if not exists jobs (
   id           text primary key,
@@ -180,6 +185,7 @@ create table if not exists jobs (
   status       text not null default 'pending' check (status in ('pending', 'running', 'done', 'failed')),
   attempts     integer not null default 0,
   error        text,
+  partial      text,
   run_after    text not null,
   created_at   text not null,
   updated_at   text not null
@@ -219,6 +225,8 @@ class SqliteQueue:
             version = self._db.execute("pragma user_version").fetchone()[0]
             if version < 1:
                 self._db.executescript(SCHEMA)
+            elif version < 2:  # v2: `partial` (a design.md being written)
+                self._db.execute("alter table jobs add column partial text")
             self._db.execute(f"pragma user_version={SCHEMA_VERSION}")
 
     def _row(self, row: sqlite3.Row | None) -> dict | None:
@@ -257,11 +265,14 @@ class SqliteQueue:
     def touch(self, job: dict) -> None:
         self.finish(job, {})
 
+    def progress(self, job: dict, partial: str) -> None:
+        self.finish(job, {"partial": partial})
+
     def finish(self, job: dict, values: dict) -> None:
         values = {**values, "updated_at": self.clock()}
         cols, args = [], []
         for key, value in values.items():
-            if key not in ("status", "attempts", "error", "run_after", "updated_at"):
+            if key not in ("status", "attempts", "error", "partial", "run_after", "updated_at"):
                 raise ValueError(f"not a job field: {key}")
             cols.append(f"{key}=?")
             args.append(_ts(value) if key in ("run_after", "updated_at") else value)

@@ -2,7 +2,7 @@ import "server-only";
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { CARD_WIDTH, cardSize, type Reference } from "@justcreate/shared";
-import { enqueueJob, RECLUSTER_AFTER } from "@/lib/jobs";
+import { enqueueJob, JobPriority, RECLUSTER_AFTER } from "@/lib/jobs";
 
 const GAP = 24;
 
@@ -104,5 +104,5 @@ export async function touchBoard(supabase: SupabaseClient, userId: string, board
   let query = supabase.from("board_items").select("reference_id", { count: "exact", head: true }).eq("board_id", boardId);
   if (board.clustered_at) query = query.gt("created_at", board.clustered_at);
   const { count } = await query;
-  if ((count ?? 0) >= RECLUSTER_AFTER) await enqueueJob(userId, "cluster", { boardId }).catch((e) => console.error(e));
+  if ((count ?? 0) >= RECLUSTER_AFTER) await enqueueJob(userId, "cluster", { boardId }, {}, JobPriority.background).catch((e) => console.error(e));
 }

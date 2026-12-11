@@ -20,6 +20,7 @@ from .db import Supabase, in_list, owned_path
 from .embed import get_clip
 from .naming import name_clusters
 from .palette import extract_palette
+from .queue import PRIORITY_BACKGROUND, PRIORITY_NORMAL, JobQueue, QueueFull, open_queue
 from .spec import run_spec_job
 from .styles import BY_KEY, assign, style_scores, style_text_matrix, word_scores
 
@@ -29,7 +30,7 @@ THUMB_MAX = 640
 THUMB_SKIP_BYTES = 150_000  # files this small are already fine as card images
 FIRST_CLUSTER_AT = 6  # a board gets its first clustering once this many references are analysed
 _style_matrix: tuple[str, np.ndarray] | None = None  # (CLIP version, style prompt embeddings), built once
-HEARTBEAT_SECONDS = 120  # a running job touches its row this often; claim_jobs reclaims rows quiet for 10 min
+HEARTBEAT_SECONDS = 120  # a running job touches its row this often; the queue reclaims rows quiet for 10 min
 REQUEUE_BACKOFF = timedelta(days=1)  # a fallback-tagged reference gets another analysis at most this often
 Image.MAX_IMAGE_PIXELS = 60_000_000  # bigger images (≈ 8000×7500) raise on decode instead of exhausting memory
 
@@ -43,23 +44,41 @@ class Defer(Exception):
 
 
 class Worker:
-    def __init__(self, settings: Settings, db: Supabase):
+    def __init__(self, settings: Settings, db: Supabase, queue: JobQueue | None = None):
         self.settings = settings
         self.db = db
+        self.queue = queue or open_queue(settings, db)
 
     # ---------- loop ----------
 
     def run_due(self) -> int:
-        """Claims and runs due jobs one at a time until none are left. Returns how many ran. One
-        at a time: a claimed job that waits behind others would look abandoned to claim_jobs."""
+        """Runs due jobs until none are left, WORKER_CONCURRENCY at a time (highest priority
+        first). Returns how many ran. Each runner claims one job at a time: a claimed job that
+        waits behind others would look abandoned to the queue."""
+        n = max(1, self.settings.worker_concurrency)
+        if n == 1:
+            return self._run_until_empty()
+        counts: list[int] = []
+        runners = [threading.Thread(target=lambda: counts.append(self._run_until_empty()), name=f"job-runner-{i}")
+                   for i in range(n)]
+        for t in runners:
+            t.start()
+        for t in runners:
+            t.join()
+        return sum(counts)
+
+    def _run_until_empty(self) -> int:
         ran = 0
         while True:
-            jobs = self.db.rpc("claim_jobs", {"n": 1})
-            if not jobs:
+            try:
+                job = self.queue.claim()
+            except Exception:  # noqa: BLE001 - the queue is unreachable: try again on the next sweep
+                log.exception("claiming a job failed")
                 return ran
-            for job in jobs:
-                self._run(job)
-                ran += 1
+            if job is None:
+                return ran
+            self._run(job)
+            ran += 1
 
     def drain(self, linger: float = 300, poll: float = 5, sleep=time.sleep) -> int:
         """For a worker that runs only when woken (Modal): runs due jobs, and while a pending job
@@ -68,16 +87,15 @@ class Worker:
         ran = 0
         while True:
             ran += self.run_due()
-            nxt = self.db.select("jobs", {"status": "eq.pending", "select": "run_after", "order": "run_after.asc", "limit": "1"})
-            if not nxt or (datetime.fromisoformat(nxt[0]["run_after"]) - datetime.now(timezone.utc)).total_seconds() > linger:
+            nxt = self.queue.next_due_at()
+            if nxt is None or (nxt - datetime.now(timezone.utc)).total_seconds() > linger:
                 return ran
             sleep(poll)
 
     def _finish(self, job: dict, values: dict) -> None:
         """Records a job's outcome, only while the row is still this run's: if the job was reclaimed
         meanwhile (it looked abandoned), the newer run owns the row."""
-        self.db.update("jobs", {"id": f"eq.{job['id']}", "status": "eq.running", "attempts": f"eq.{job['attempts']}"},
-                       {**values, "updated_at": _now()})
+        self.queue.finish(job, values)
 
     def _run(self, job: dict) -> None:
         stop = threading.Event()
@@ -85,8 +103,7 @@ class Worker:
         def heartbeat() -> None:
             while not stop.wait(HEARTBEAT_SECONDS):
                 try:
-                    self.db.update("jobs", {"id": f"eq.{job['id']}", "status": "eq.running", "attempts": f"eq.{job['attempts']}"},
-                                   {"updated_at": _now()})
+                    self.queue.touch(job)
                 except Exception:  # noqa: BLE001 - a missed beat only risks a duplicate run
                     log.warning("heartbeat for job %s failed", job["id"])
 
@@ -118,8 +135,11 @@ class Worker:
             })
             log.info("job %s %s deferred: %s", job["kind"], job["id"], wait)
         except Exception as err:  # noqa: BLE001 - one bad job must not stop the worker
-            log.exception("job %s %s failed", job["kind"], job["id"])
             final = job["attempts"] >= self.settings.max_attempts
+            if final:  # dead letter: not claimed again until someone retries it (`python -m worker retry`)
+                log.exception("job %s %s failed for good after %d attempts", job["kind"], job["id"], job["attempts"])
+            else:
+                log.exception("job %s %s failed (attempt %d of %d)", job["kind"], job["id"], job["attempts"], self.settings.max_attempts)
             retry_at = datetime.now(timezone.utc) + timedelta(minutes=2 ** job["attempts"])
             self._finish(job, {
                 "status": "failed" if final else "pending",
@@ -242,19 +262,19 @@ class Worker:
                 continue
             if board[0]["clustered_at"]:
                 if recluster:
-                    self._queue_cluster(user_id, b["board_id"])
+                    self._queue_cluster(user_id, b["board_id"], PRIORITY_BACKGROUND)
                 continue
             members = [i["reference_id"] for i in self.db.select("board_items", {"board_id": f"eq.{b['board_id']}", "select": "reference_id"})]
             analysed = self.db.select("embeddings", {"reference_id": in_list(members), "select": "reference_id"})
             if len(analysed) >= FIRST_CLUSTER_AT:
-                self._queue_cluster(user_id, b["board_id"])
+                self._queue_cluster(user_id, b["board_id"], PRIORITY_NORMAL)
 
-    def _queue_cluster(self, user_id: str, board_id: str) -> None:
+    def _queue_cluster(self, user_id: str, board_id: str, priority: int) -> None:
         try:
-            self.db.insert("jobs", {"user_id": user_id, "kind": "cluster", "board_id": board_id})
-        except RuntimeError as err:
-            if "23505" not in str(err):  # already queued
-                raise
+            self.queue.enqueue(user_id, "cluster", board_id=board_id, priority=priority)  # already queued: no-op
+        except QueueFull:
+            # The next analysis on this board asks again; so does the board's auto re-cluster.
+            log.warning("queue full: clustering board %s not queued", board_id)
 
     def requeue_fallbacks(self) -> int:
         """Re-queues analysis for references that only got fallback tags (quota hit, outage), when a
@@ -262,27 +282,29 @@ class Worker:
         if not self.settings.provider:
             return 0
         queued = 0
+        if not self.queue.accepting(PRIORITY_BACKGROUND):
+            log.info("queue full: fallback-tagged references wait for the next sweep")
+            return 0
         # Each reference at most once a day: some never get past the model (it always fails on them),
         # and every try costs quota.
         since = (datetime.now(timezone.utc) - REQUEUE_BACKOFF).isoformat()
-        tried = {j["reference_id"] for j in self.db.select("jobs", {"kind": "eq.analyze", "created_at": f"gte.{since}", "select": "reference_id"})}
+        tried = self.queue.queued_since("analyze", since)
         for row in self.db.select("analyses", {"model_version": f"eq.{vision.HEURISTIC_VERSION}", "select": "reference_id,user_id"}):
             if row["reference_id"] in tried:
                 continue
             try:
-                self.db.insert("jobs", {"user_id": row["user_id"], "kind": "analyze", "reference_id": row["reference_id"]})
-                queued += 1
-            except RuntimeError as err:
-                if "23505" not in str(err):  # already queued
-                    raise
+                if self.queue.enqueue(row["user_id"], "analyze", reference_id=row["reference_id"],
+                                      priority=PRIORITY_BACKGROUND) == "queued":
+                    queued += 1
+            except QueueFull:
+                break  # the rest wait for the next sweep
         return queued
 
     def _wait_for_analyses(self, board_id: str, ids: list[str] | None = None) -> None:
         """Clustering and specs need every reference analysed: defer while analyses are pending."""
         if ids is None:
             ids = [i["reference_id"] for i in self.db.select("board_items", {"board_id": f"eq.{board_id}", "select": "reference_id"})]
-        if ids and self.db.select("jobs", {"kind": "eq.analyze", "status": "in.(pending,running)",
-                                           "reference_id": in_list(ids), "select": "id", "limit": "1"}):
+        if ids and self.queue.has_open("analyze", ids):
             raise Defer("references on this board are still being analysed", seconds=30)
 
     # ---------- cluster ----------

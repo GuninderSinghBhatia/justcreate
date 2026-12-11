@@ -2,7 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { enqueueJob } from "@/lib/jobs";
+import { enqueueJob, JobPriority } from "@/lib/jobs";
 import { must, ownBoard, requireUser, userFacing, UserError } from "@/lib/require-user";
 import { SPEC_SECTIONS } from "@/lib/spec";
 import { DEMO_GENERATIONS, isDemoUser } from "@/lib/demo";
@@ -57,7 +57,7 @@ async function queueSpec(boardId: string, params: Record<string, unknown>) {
   if (!usage.left) {
     throw new UserError(`Monthly limit reached (${usage.limit} AI generations). Editing and downloading still work.`);
   }
-  const result = await enqueueJob(user.id, "spec", { boardId }, params);
+  const result = await enqueueJob(user.id, "spec", { boardId }, params, JobPriority.user);
   // One design.md is written at a time per board (and the free AI tier is paced per minute).
   if (result === "already-queued") throw new UserError("Another design.md is being written for this board. Try again when it's done.");
   revalidatePath("/board/spec");

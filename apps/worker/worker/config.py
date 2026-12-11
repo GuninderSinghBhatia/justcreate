@@ -75,6 +75,13 @@ class Settings:
     # provider → (requests/min, tokens/min); 0 = no limit. From <PROVIDER>_RPM / <PROVIDER>_TPM.
     rate_limits: dict[str, tuple[int, int]] = field(default_factory=dict)
     hf_warmup_seconds: float = 300.0  # how long the start-up ping waits for a scaled-to-zero endpoint
+    # Job queue (worker/queue.py).
+    job_store: str = "supabase"  # JOB_STORE: "supabase" (the web app's jobs table) or "sqlite" (local file)
+    job_db_path: str = str(Path.home() / "JustCreate" / "jobs.db")
+    queue_max_pending: int = 200  # backpressure: past this many waiting jobs, only user-clicked ones are taken
+    worker_concurrency: int = 2  # jobs run at once
+    # provider → most calls in flight at once; from <PROVIDER>_CONCURRENCY, else LLM_CONCURRENCY. 0 = no limit.
+    llm_concurrency: dict[str, int] = field(default_factory=dict)
 
     @property
     def hf_ready(self) -> bool:
@@ -140,4 +147,9 @@ def load_settings() -> Settings:
         rate_limits={p: (int(env.get(f"{p.upper()}_RPM", "0")), int(env.get(f"{p.upper()}_TPM", "0")))
                      for p in PROVIDERS if env.get(f"{p.upper()}_RPM") or env.get(f"{p.upper()}_TPM")},
         hf_warmup_seconds=float(env.get("HF_WARMUP_SECONDS", "300")),
+        job_store=(env.get("JOB_STORE") or "supabase").strip().lower(),
+        job_db_path=env.get("JOB_DB_PATH") or str(Path.home() / "JustCreate" / "jobs.db"),
+        queue_max_pending=int(env.get("QUEUE_MAX_PENDING", "200")),
+        worker_concurrency=max(1, int(env.get("WORKER_CONCURRENCY", "2"))),
+        llm_concurrency={p: int(env.get(f"{p.upper()}_CONCURRENCY") or env.get("LLM_CONCURRENCY") or "2") for p in PROVIDERS},
     )

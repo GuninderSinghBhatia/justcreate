@@ -4,6 +4,8 @@
     uv run python -m worker once    # run all due jobs, then exit (tests, cron)
     uv run python -m worker eval    # cluster-quality numbers for the weekly metric
     uv run python -m worker reanalyze  # re-run AI analysis on fallback-tagged references
+    uv run python -m worker queue      # jobs waiting / running / failed, and the failed ones
+    uv run python -m worker retry <job id> ... | --all   # put failed (dead-letter) jobs back
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from .config import load_settings
 from .db import Supabase
 from .jobs import Worker
 from .llm import warm_up
+from .queue import JobQueue, open_queue
 
 REQUEUE_SECONDS = 3600
 
@@ -32,6 +35,8 @@ def serve() -> None:
     settings = load_settings()
     wake = threading.Event()
     app = FastAPI(title="JustCreate worker")
+    db = Supabase(settings)
+    queue = open_queue(settings, db)
 
     @app.get("/health")
     def health() -> dict:
@@ -43,9 +48,19 @@ def serve() -> None:
         wake.set()
         return {"ok": True}
 
+    @app.get("/queue")
+    def queue_status() -> dict:
+        return {**queue.counts(), "accepting": queue.accepting(), "failed_jobs": queue.failed(20)}
+
+    @app.post("/jobs/{job_id}/retry")
+    def retry_job(job_id: str) -> dict:
+        result = queue.retry(job_id)
+        if result == "queued":
+            wake.set()
+        return {"ok": result in ("queued", "already-queued"), "result": result}
+
     def loop() -> None:
-        db = Supabase(settings)
-        worker = Worker(settings, db)
+        worker = Worker(settings, db, queue)
         next_requeue = 0.0
         while True:
             try:
@@ -93,6 +108,39 @@ def reanalyze() -> None:
         db.close()
 
 
+def _cli_queue(settings) -> tuple[Supabase, JobQueue]:
+    db = Supabase(settings)
+    return db, open_queue(settings, db)
+
+
+def queue_status() -> None:
+    settings = load_settings()
+    db, queue = _cli_queue(settings)
+    try:
+        counts = queue.counts()
+        print(f"pending {counts['pending']}, running {counts['running']}, failed {counts['failed']}"
+              f"{'' if queue.accepting() else ' (full: only user-clicked jobs are taken)'}")
+        for job in queue.failed():
+            print(f"  {job['id']}  {job['kind']:<8} attempts {job['attempts']}  {(job.get('error') or '')[:100]}")
+    finally:
+        db.close()
+
+
+def retry() -> None:
+    """Puts dead-letter (failed) jobs back in the queue with fresh attempts."""
+    settings = load_settings()
+    db, queue = _cli_queue(settings)
+    args = sys.argv[2:]
+    try:
+        ids = [j["id"] for j in queue.failed(limit=10_000)] if args == ["--all"] else args
+        if not ids:
+            raise SystemExit("usage: python -m worker retry <job id> ... | --all")
+        for job_id in ids:
+            log.info("%s: %s", job_id, queue.retry(job_id))
+    finally:
+        db.close()
+
+
 def evaluate() -> None:
     from .evaluate import report
 
@@ -106,4 +154,5 @@ def evaluate() -> None:
 
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else "serve"
-    {"serve": serve, "once": once, "eval": evaluate, "reanalyze": reanalyze}.get(command, serve)()
+    {"serve": serve, "once": once, "eval": evaluate, "reanalyze": reanalyze, "queue": queue_status,
+     "retry": retry}.get(command, serve)()

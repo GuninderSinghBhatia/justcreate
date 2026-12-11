@@ -12,6 +12,9 @@ rate limiter per provider, and the idempotency key of the job being run.
   through (half-open): success closes it, failure opens it again.
 - Token buckets per provider for requests/min and tokens/min (<PROVIDER>_RPM / <PROVIDER>_TPM,
   off by default): a call waits until both buckets have room.
+- A concurrency limit per provider (<PROVIDER>_CONCURRENCY, else LLM_CONCURRENCY): at most that
+  many requests in flight at once across the worker's job threads. Held only while a request is
+  out, not while a retry sleeps.
 
 Module state (breakers, buckets) is per process, like the provider clients in llm.py.
 """
@@ -44,6 +47,7 @@ _job: contextvars.ContextVar[str | None] = contextvars.ContextVar("llm_job", def
 _lock = threading.Lock()
 _breakers: dict[str, CircuitBreaker] = {}
 _buckets: dict[str, tuple[TokenBucket | None, TokenBucket | None]] = {}
+_slots: dict[str, threading.BoundedSemaphore | None] = {}
 
 
 class CircuitOpen(RuntimeError):
@@ -213,6 +217,30 @@ def _limits(settings: Settings, provider: str) -> tuple[TokenBucket | None, Toke
         return _buckets[provider]
 
 
+def slots(settings: Settings, provider: str) -> threading.BoundedSemaphore | None:
+    """The provider's in-flight limit (None: no limit)."""
+    with _lock:
+        if provider not in _slots:
+            n = settings.llm_concurrency.get(provider, 0)
+            _slots[provider] = threading.BoundedSemaphore(n) if n > 0 else None
+        return _slots[provider]
+
+
+@contextmanager
+def _in_flight(settings: Settings, provider: str) -> Iterator[None]:
+    sem = slots(settings, provider)
+    if sem is None:
+        yield
+        return
+    if not sem.acquire(blocking=False):
+        log.info("%s: %d calls in flight; waiting for a slot", provider, settings.llm_concurrency.get(provider, 0))
+        sem.acquire()
+    try:
+        yield
+    finally:
+        sem.release()
+
+
 def breaker(settings: Settings, provider: str) -> CircuitBreaker:
     with _lock:
         if provider not in _breakers:
@@ -221,10 +249,11 @@ def breaker(settings: Settings, provider: str) -> CircuitBreaker:
 
 
 def reset() -> None:
-    """Forget every breaker and bucket (tests; a settings change)."""
+    """Forget every breaker, bucket and in-flight limit (tests; a settings change)."""
     with _lock:
         _breakers.clear()
         _buckets.clear()
+        _slots.clear()
 
 
 # ---------- the wrapper ----------
@@ -244,7 +273,8 @@ def call(settings: Settings, provider: str, fn: Callable[[], R], tokens: int = 0
     for attempt in range(1, attempts + 1):
         acquire(settings, provider, tokens)
         try:
-            result = fn()
+            with _in_flight(settings, provider):
+                result = fn()
         except Exception as err:
             if not is_transient(err):
                 gate.release()

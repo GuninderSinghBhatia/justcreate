@@ -5,6 +5,9 @@ import { createAdminClient } from "@/lib/supabase/server";
 
 type JobKind = "analyze" | "cluster" | "spec";
 
+/** Claim order (migration 0009): what the user clicked, then captures, then automatic work. */
+export const JobPriority = { user: 10, normal: 5, background: 0 } as const;
+
 /**
  * Queues background work for the Python worker. Jobs are written with the secret key because
  * users can only read their jobs. Duplicate open jobs are ignored (unique partial indexes).
@@ -14,10 +17,11 @@ export async function enqueueJob(
   kind: JobKind,
   target: { referenceId?: string; boardId?: string },
   params: Record<string, unknown> = {},
+  priority: number = JobPriority.normal,
 ): Promise<"queued" | "already-queued"> {
   const { error } = await createAdminClient()
     .from("jobs")
-    .insert({ user_id: userId, kind, reference_id: target.referenceId ?? null, board_id: target.boardId ?? null, params });
+    .insert({ user_id: userId, kind, reference_id: target.referenceId ?? null, board_id: target.boardId ?? null, params, priority });
   // 23505 = an open job of this kind already exists: nothing to do.
   if (error && error.code !== "23505") throw new Error(`Couldn't queue ${kind}: ${error.message}`);
   // After the response: a serverless host may stop work left running once it's sent.

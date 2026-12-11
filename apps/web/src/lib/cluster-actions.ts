@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { SessionUser } from "@/lib/supabase/server";
-import { enqueueJob } from "@/lib/jobs";
+import { enqueueJob, JobPriority } from "@/lib/jobs";
 import { allow } from "@/lib/rate-limit";
 import { must, ownBoard, requireUser, userFacing, UserError } from "@/lib/require-user";
 import { createAdminClient } from "@/lib/supabase/server";
@@ -134,7 +134,7 @@ export async function reclusterBoard(boardId: string) {
     await ownBoard(supabase, boardId);
     // Re-clustering names groups with the LLM: a few runs a minute is plenty for a button.
     if (!allow(`recluster:${user.id}`, 3)) throw new UserError("Re-clustering was just started. Try again in a minute.");
-    await enqueueJob(user.id, "cluster", { boardId });
+    await enqueueJob(user.id, "cluster", { boardId }, {}, JobPriority.user);
     revalidatePath("/board");
   });
 }

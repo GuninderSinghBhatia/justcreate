@@ -43,7 +43,9 @@ class Settings:
     anthropic_api_key: str | None
     gemini_api_key: str | None
     groq_api_key: str | None
-    llm_provider: str | None  # LLM_PROVIDER: force "anthropic" | "groq" | "gemini"
+    # LLM_PROVIDER: force "anthropic" | "groq" | "gemini", or "hf": the fine-tuned model writes cluster
+    # names and design.md while per-image analysis stays on the first of the others with a key.
+    llm_provider: str | None
     # Per-reference tagging runs on every save, so it uses the cheap model; naming clusters
     # needs more judgement. Both overridable.
     analysis_model: str
@@ -56,15 +58,33 @@ class Settings:
     clip_pretrained: str
     poll_seconds: float
     max_attempts: int
+    # Hugging Face Inference Endpoint (OpenAI-compatible chat completions): HF_BASE_URL is the
+    # endpoint's .../v1 URL. Defaulted so tests and older setups don't have to pass them.
+    hf_base_url: str | None = None
+    hf_api_key: str | None = None
+    hf_model: str | None = None
+    hf_images: bool = False  # HF_IMAGES=1: the endpoint's model takes images (key references for design.md)
+
+    @property
+    def hf_ready(self) -> bool:
+        return bool(self.hf_base_url and self.hf_api_key and self.hf_model)
 
     @property
     def provider(self) -> str | None:
-        """LLM_PROVIDER if its key is set, else Claude, Groq, Gemini in that order, else None
-        (metadata/colour fallback)."""
+        """The provider for per-image analysis, and the fallback for the others: LLM_PROVIDER if its
+        key is set, else Claude, Groq, Gemini in that order, else None (metadata/colour fallback).
+        Never "hf": see provider_for."""
         keys = {"anthropic": self.anthropic_api_key, "groq": self.groq_api_key, "gemini": self.gemini_api_key}
         if self.llm_provider in keys and keys[self.llm_provider]:
             return self.llm_provider
         return next((name for name, key in keys.items() if key), None)
+
+    def provider_for(self, task: str) -> str | None:
+        """"analysis" → provider. "naming" / "spec" → "hf" when LLM_PROVIDER=hf and the endpoint is
+        fully configured (else the same fallback as analysis)."""
+        if task != "analysis" and self.llm_provider == "hf" and self.hf_ready:
+            return "hf"
+        return self.provider
 
     @property
     def analysis_model_name(self) -> str:
@@ -96,4 +116,8 @@ def load_settings() -> Settings:
         clip_pretrained=env.get("CLIP_PRETRAINED", "laion2b_s34b_b79k"),
         poll_seconds=float(env.get("POLL_SECONDS", "5")),
         max_attempts=int(env.get("MAX_ATTEMPTS", "5")),
+        hf_base_url=(env.get("HF_BASE_URL") or "").rstrip("/") or None,
+        hf_api_key=env.get("HF_API_KEY") or None,
+        hf_model=env.get("HF_MODEL") or None,
+        hf_images=env.get("HF_IMAGES", "").strip().lower() in ("1", "true", "yes"),
     )

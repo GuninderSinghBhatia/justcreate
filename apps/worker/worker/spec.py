@@ -23,7 +23,7 @@ from sklearn.cluster import KMeans
 
 from .config import Settings
 from .db import Supabase, in_list, owned_path
-from .llm import UNTRUSTED_RULE, model_for, prompt_budget, structured, untrusted
+from .llm import UNTRUSTED_RULE, Route, prompt_budget, routes, structured, untrusted
 from .palette import to_hex
 from .styles import STYLES
 
@@ -156,13 +156,13 @@ def run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str, 
         if not current:
             section = None  # nothing to patch yet: generate the whole document
     if section:
-        body, model, reason = _with_fallback(settings, lambda m: regenerate_section(settings, board, current["markdown"], section, m))
+        body, model, reason = _with_fallback(settings, lambda r: regenerate_section(settings, board, current["markdown"], section, r))
         if body is None:
             raise RuntimeError(f"couldn't rewrite the section: {reason}")
         markdown = replace_section(current["markdown"], TITLE[section], clean_body(body, board, TITLE[section]))
         kind, extra = "section", {"section": section}
     else:
-        sections, model, reason = _with_fallback(settings, lambda m: generate_sections(settings, db, board, m))
+        sections, model, reason = _with_fallback(settings, lambda r: generate_sections(settings, db, board, r))
         if sections is None:
             sections, model, kind = draft_sections(board), "draft-v1", "draft"
             extra = {"fallback_reason": reason}
@@ -177,19 +177,28 @@ def run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str, 
 
 
 def _with_fallback(settings: Settings, call):
-    """Main model, then the cheaper one (separate quota). Returns (result, model, reason): result
-    is None when every model failed, with a short reason the page can show."""
-    if not settings.provider:
+    """The fine-tuned HF model (when routed there), then the current provider's main model, then its
+    cheaper one (separate quota). Returns (result, model, reason): result is None when every model
+    failed, with a short reason the page can show."""
+    chain = spec_routes(settings)
+    if not chain:
         return None, None, "no AI model is configured"
     tried = []
-    for model in dict.fromkeys([model_for(settings, "spec"), model_for(settings, "analysis")]):
+    for route in chain:
         try:
-            return call(model), model, None
+            return call(route), route.model, None
         except Exception as err:  # noqa: BLE001 - quota/outage: try the next model
             tried.append(str(err))
-            log.warning("spec generation with %s failed: %s", model, str(err)[:300])
+            log.warning("spec generation with %s (%s) failed: %s", route.model, route.provider, str(err)[:300])
     log.warning("all models failed: %s", [t[:160] for t in tried])
     return None, None, failure_reason(tried)
+
+
+def spec_routes(settings: Settings) -> list[Route]:
+    chain = routes(settings, "spec")
+    if settings.provider:
+        chain.append(Route(settings.provider, routes(settings, "analysis")[0].model))
+    return list(dict.fromkeys(chain))
 
 
 def failure_reason(errors: list[str]) -> str:
@@ -338,17 +347,17 @@ def _reference_line(board: Board, ref_id: str) -> str:
 
 # ---------- LLM steps ----------
 
-def generate_sections(settings: Settings, db: Supabase, board: Board, model: str) -> dict[str, str]:
+def generate_sections(settings: Settings, db: Supabase, board: Board, route: Route) -> dict[str, str]:
     agg = aggregate(board)
-    if settings.provider == "groq":
-        return generate_in_batches(settings, board, agg, model)
-    budget = prompt_budget(settings)
+    if route.provider == "groq":
+        return generate_in_batches(settings, board, agg, route)
+    budget = prompt_budget(settings, route.provider)
     briefs = ""
     if len(board.groups) > 1:  # map: one brief per cluster
         out = []
         for name, members in board.groups:
             brief = structured(settings, "spec", SYSTEM, f"Cluster “{name}” on board “{board.name}”.\n\nReferences:\n"
-                               f"{reference_lines(board, members, budget)}\n\nWrite the brief.", ClusterBrief, model=model)
+                               f"{reference_lines(board, members, budget)}\n\nWrite the brief.", ClusterBrief, route=route)
             out.append(f"### {name}\n" + "\n".join(f"- {k}: {v}" for k, v in brief.model_dump().items()))
         briefs = "Cluster briefs:\n" + "\n\n".join(out) + "\n\n"
     prompt = (
@@ -359,11 +368,11 @@ def generate_sections(settings: Settings, db: Supabase, board: Board, model: str
         f"The attached images are key references: {', '.join(f'[ref:{board.short[r]}]' for r in key_images(board))}.\n"
         "Write every section of design.md."
     )
-    result = structured(settings, "spec", SYSTEM, prompt, SpecSections, images=load_images(db, board), model=model)
+    result = structured(settings, "spec", SYSTEM, prompt, SpecSections, images=load_images(db, board), route=route)
     return result.model_dump()
 
 
-def generate_in_batches(settings: Settings, board: Board, agg: dict, model: str) -> dict[str, str]:
+def generate_in_batches(settings: Settings, board: Board, agg: dict, route: Route) -> dict[str, str]:
     """The whole document in SECTION_BATCHES calls, each prompt trimmed to fit one request."""
     head = board_header(board, agg)
     out: dict[str, str] = {}
@@ -375,7 +384,7 @@ def generate_in_batches(settings: Settings, board: Board, agg: dict, model: str)
         room = _room(out_tokens, head, earlier, ask)
         prompt = f"{head}\nReferences:\n{reference_lines(board, budget=room)}\n{earlier}{ask}"
         schema = _section_model(keys, f"DesignSpecPart{n}")
-        out.update(_twice(lambda: structured(settings, "spec", SYSTEM, prompt, schema, model=model, max_tokens=out_tokens)).model_dump())
+        out.update(_twice(lambda: structured(settings, "spec", SYSTEM, prompt, schema, route=route, max_tokens=out_tokens)).model_dump())
     return out
 
 
@@ -404,25 +413,25 @@ def _room(out_tokens: int, *fixed: str) -> int:
     return max(1200, int((GROQ_REQUEST_TOKENS - used) * CHARS_PER_TOKEN))
 
 
-def regenerate_section(settings: Settings, board: Board, current_markdown: str, section: str, model: str) -> str:
+def regenerate_section(settings: Settings, board: Board, current_markdown: str, section: str, route: Route) -> str:
     key, title, hint = next(s for s in SECTIONS if s[0] == section)
     agg = json.dumps(aggregate(board), separators=(',', ':'))
     ask = f"Rewrite only the section “{title}”. {hint}"
-    if settings.provider == "groq":
+    if route.provider == "groq":
         # One request: the current document and the references share what's left after the answer.
         out_tokens = 2600
         doc_budget = max(2000, _room(out_tokens, agg, ask) // 2)
         current = current_markdown[:doc_budget]
         refs = reference_lines(board, budget=_room(out_tokens, agg, ask, current))
     else:
-        out_tokens, budget = None, prompt_budget(settings)  # the current document shares the budget with the references
+        out_tokens, budget = None, prompt_budget(settings, route.provider)  # the current document shares the budget with the references
         current, refs = current_markdown[:budget], reference_lines(board, budget=budget // 2)
     prompt = (
         f"{board.focus_line()}Board: “{board.name}”. Measured aggregates:\n{agg}\n\n"
         f"References:\n{refs}\n\n"
         f"Current design.md (the user may have edited it — stay consistent with it):\n{current}\n\n{ask}"
     )
-    return _twice(lambda: structured(settings, "spec", SYSTEM, prompt, SectionText, model=model, max_tokens=out_tokens)).markdown
+    return _twice(lambda: structured(settings, "spec", SYSTEM, prompt, SectionText, route=route, max_tokens=out_tokens)).markdown
 
 
 def key_images(board: Board) -> list[str]:

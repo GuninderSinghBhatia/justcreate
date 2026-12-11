@@ -1,20 +1,27 @@
-"""One structured-output call over whichever LLM is configured (Claude, Groq or Gemini).
+"""One structured-output call over whichever LLM is configured (Claude, Groq, Gemini, or the
+fine-tuned model on a Hugging Face endpoint for naming and design.md).
 
-Both providers return a validated Pydantic object, so callers don't care which one ran.
+Every provider returns a validated Pydantic object, so callers don't care which one ran.
 """
 
 from __future__ import annotations
 
 import base64
 import io
+import json
+import logging
+import re
 import time
+from dataclasses import dataclass
 from typing import TypeVar
 
+import httpx
 from PIL import Image
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from .config import Settings
 
+log = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 MAX_SIDE = 1024  # resize images before sending: cheaper, and enough detail for style analysis
 RETRY_WAITS = (3, 8)  # seconds between in-job retries on 429/5xx
@@ -36,34 +43,168 @@ def untrusted(value: object, limit: int = 500) -> str:
     return text.replace("[ref:", "(ref ").replace("[", "(").replace("]", ")")[:limit]
 
 
-def model_for(settings: Settings, task: str) -> str:
+@dataclass(frozen=True)
+class Route:
+    """Which provider and model one call goes to."""
+    provider: str
+    model: str
+
+
+def _model(settings: Settings, provider: str | None, task: str) -> str:
     """"analysis" runs once per reference (cheap model); "naming" and "spec" use the stronger one."""
-    if settings.provider == "anthropic":
+    if provider == "hf":
+        return settings.hf_model or ""
+    if provider == "anthropic":
         return settings.analysis_model if task == "analysis" else settings.naming_model
-    if settings.provider == "groq":
+    if provider == "groq":
         return settings.groq_vision_model if task == "analysis" else settings.groq_text_model
     return settings.gemini_model if task == "analysis" else settings.gemini_naming_model
 
 
-def prompt_budget(settings: Settings) -> int:
+def model_for(settings: Settings, task: str) -> str:
+    return _model(settings, settings.provider_for(task), task)
+
+
+def routes(settings: Settings, task: str) -> list[Route]:
+    """Providers to try for a task, in order: the fine-tuned HF model (when routed there), then the
+    current provider as its fallback (D4). Empty when nothing is configured."""
+    chain: list[Route] = []
+    for provider in dict.fromkeys([settings.provider_for(task), settings.provider]):
+        if provider:
+            chain.append(Route(provider, _model(settings, provider, task)))
+    return chain
+
+
+def prompt_budget(settings: Settings, provider: str | None = None) -> int:
     """Characters of reference detail a spec prompt may use. Groq's free tier caps a request
-    at ~8k tokens per minute (input + output), so its prompts must stay small."""
-    return 9_000 if settings.provider == "groq" else 60_000
+    at ~8k tokens per minute (input + output), so its prompts must stay small; the others
+    (the HF endpoint included) get the large budget."""
+    provider = provider or settings.provider_for("spec")
+    return 9_000 if provider == "groq" else 60_000
 
 
 def structured(settings: Settings, task: str, system: str, text: str, schema: type[T],
-               images: list[Image.Image] | None = None, model: str | None = None, max_tokens: int | None = None) -> T:
-    model = model or model_for(settings, task)
-    if settings.provider == "groq":
+               images: list[Image.Image] | None = None, route: Route | None = None, max_tokens: int | None = None) -> T:
+    """With `route`, exactly that provider/model (the caller handles fallback). Without, every
+    route for the task in turn: the last failure is raised."""
+    chain = [route] if route else routes(settings, task)
+    if not chain:
+        raise RuntimeError("no LLM provider configured")
+    for n, r in enumerate(chain):
+        try:
+            return _call(settings, r, task, system, text, schema, images, max_tokens)
+        except Exception as err:  # noqa: BLE001 - outage / bad answer: the next provider may manage
+            if n == len(chain) - 1:
+                raise
+            log.warning("%s (%s) failed, falling back to %s: %s", r.provider, r.model, chain[n + 1].provider, str(err)[:200])
+    raise AssertionError("unreachable")
+
+
+def _call(settings: Settings, route: Route, task: str, system: str, text: str, schema: type[T],
+          images: list[Image.Image] | None, max_tokens: int | None) -> T:
+    provider, model = route.provider, route.model
+    if provider == "groq":
         # Only the vision model takes images; smaller images keep Groq's per-minute token budget.
         jpegs = [_jpeg(i, 768) for i in images or []] if model == settings.groq_vision_model else []
         return _groq(settings, model, task, system, text, schema, jpegs, max_tokens)
+    if provider == "hf":
+        jpegs = [_jpeg(i) for i in images or []] if settings.hf_images else []
+        return _hf(settings, model, task, system, text, schema, jpegs, max_tokens)
     jpegs = [_jpeg(i) for i in images or []]
-    if settings.provider == "anthropic":
+    if provider == "anthropic":
         return _claude(settings, model, task, system, text, schema, jpegs)
-    if settings.provider == "gemini":
+    if provider == "gemini":
         return _gemini(settings, model, system, text, schema, jpegs)
-    raise RuntimeError("no LLM provider configured")
+    raise RuntimeError(f"unknown LLM provider {provider!r}")
+
+
+# ---------- Hugging Face (OpenAI-compatible chat completions) ----------
+
+HF_TIMEOUT = httpx.Timeout(180.0, connect=10.0)  # writing design.md can take minutes; connecting can't
+_hf_client: httpx.Client | None = None
+_hf_schema_mode: bool | None = None  # None: not known yet; False: the endpoint refused json_schema
+THINK = re.compile(r"<think>.*?(?:</think>|$)", re.S)
+FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
+
+
+class HFError(RuntimeError):
+    def __init__(self, status: int, body: str):
+        # The status stays in the text: spec.failure_reason reads "429", "413" and so on from it.
+        super().__init__(f"HF endpoint error {status}: {body[:300]}")
+        self.status = status
+
+
+def _hf(settings: Settings, model: str, task: str, system: str, text: str, schema: type[T], jpegs: list[bytes],
+        max_tokens: int | None = None) -> T:
+    """JSON-schema mode first. An endpoint that doesn't support it (400/422 naming the response
+    format) is remembered for the process, and the schema goes into the prompt instead; a reply
+    that doesn't parse there is asked for once more."""
+    global _hf_schema_mode
+    max_tokens = max_tokens or (8192 if task == "spec" else 2500)
+    schema_json = strict_schema(schema)
+    last: Exception | None = None
+    for _ in range(2):
+        try:
+            if _hf_schema_mode is not False:
+                out = _hf_post(settings, model, system, text, jpegs, max_tokens, {
+                    "type": "json_schema", "json_schema": {"name": schema.__name__, "schema": schema_json, "strict": True},
+                })
+                _hf_schema_mode = True
+            else:
+                prompted = (f"{system}\n\nReply with one JSON object and nothing else (no prose, no code fence), "
+                            f"matching this JSON schema:\n{json.dumps(schema_json, separators=(',', ':'))}")
+                out = _hf_post(settings, model, prompted, text, jpegs, max_tokens, None)
+            return schema.model_validate_json(_json_text(out))
+        except HFError as err:
+            unsupported = err.status in (400, 422) and _hf_schema_mode is None and any(
+                word in str(err).lower() for word in ("response_format", "json_schema", "grammar"))
+            if not unsupported:
+                raise
+            log.info("HF endpoint doesn't support JSON-schema output; putting the schema in the prompt")
+            _hf_schema_mode = False
+            return _hf(settings, model, task, system, text, schema, jpegs, max_tokens)
+        except ValidationError as err:
+            last = err
+            log.warning("HF reply didn't match the schema, asking once more: %s", str(err)[:200])
+    # Already retried once here: not worded like the strict-mode misses spec._twice retries again.
+    raise RuntimeError(f"HF model returned no valid JSON ({model}): {str(last)[:300]}")
+
+
+def _hf_post(settings: Settings, model: str, system: str, text: str, jpegs: list[bytes], max_tokens: int,
+             response_format: dict | None) -> str:
+    global _hf_client
+    # One pooled client: keep-alive saves a TLS handshake per call.
+    _hf_client = _hf_client or httpx.Client(timeout=HF_TIMEOUT, limits=httpx.Limits(max_keepalive_connections=4))
+    content: str | list[dict] = text
+    if jpegs:
+        content = [
+            *({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.standard_b64encode(j).decode("ascii")}} for j in jpegs),
+            {"type": "text", "text": text},
+        ]
+    body: dict = {
+        "model": model,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
+        "max_tokens": max_tokens,
+        "temperature": 0.3,
+    }
+    if response_format:
+        body["response_format"] = response_format
+    response = _hf_client.post(f"{settings.hf_base_url}/chat/completions", json=body,
+                               headers={"Authorization": f"Bearer {settings.hf_api_key}"})
+    if response.status_code >= 400:
+        raise HFError(response.status_code, response.text)
+    choice = (response.json().get("choices") or [{}])[0]
+    out = (choice.get("message") or {}).get("content")
+    if not out:
+        raise RuntimeError(f"HF model returned no output ({model}, finish={choice.get('finish_reason')})")
+    return out
+
+
+def _json_text(out: str) -> str:
+    """The JSON in a reply: reasoning (<think>…</think>) and a code fence around it removed."""
+    out = FENCE.sub("", THINK.sub("", out).strip()).strip()
+    start, end = out.find("{"), out.rfind("}")
+    return out[start:end + 1] if start != -1 and end > start else out
 
 
 def _groq(settings: Settings, model: str, task: str, system: str, text: str, schema: type[T], jpegs: list[bytes],

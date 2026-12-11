@@ -34,7 +34,8 @@ def serve() -> None:
 
     @app.get("/health")
     def health() -> dict:
-        return {"ok": True, "provider": settings.provider, "analysis_model": settings.analysis_model_name}
+        return {"ok": True, "provider": settings.provider, "analysis_model": settings.analysis_model_name,
+                "text_provider": settings.provider_for("spec")}
 
     @app.post("/wake")
     def wake_up() -> dict:
@@ -59,7 +60,10 @@ def serve() -> None:
             wake.clear()
 
     threading.Thread(target=loop, daemon=True, name="jobs").start()
-    log.info("LLM provider: %s (%s)", settings.provider or "none — metadata/colour tags", settings.analysis_model_name)
+    log.info("LLM provider: %s (%s); names + design.md: %s", settings.provider or "none — metadata/colour tags",
+             settings.analysis_model_name, settings.provider_for("spec") or "none")
+    if settings.llm_provider == "hf" and not settings.hf_ready:
+        log.warning("LLM_PROVIDER=hf but HF_BASE_URL / HF_API_KEY / HF_MODEL are not all set: using %s", settings.provider or "no model")
     # Local default: loopback only. Containers set HOST=0.0.0.0 and the platform's PORT.
     host, port = os.environ.get("HOST", "127.0.0.1"), int(os.environ.get("PORT", "8100"))
     uvicorn.run(app, host=host, port=port, log_level="warning")

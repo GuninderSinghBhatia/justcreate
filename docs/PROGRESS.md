@@ -109,6 +109,14 @@ Secrets: `apps/web/.env.local` (gitignored) holds Supabase URL + keys; the worke
 - [ ] 60-second demo video for the landing page; launch posts
 - [ ] Optional: publish `@justcreate/mcp` to npm so setup is `npx -y @justcreate/mcp`
 
+## Production build (local-first desktop app): [PRODUCTION-SPEC.md](PRODUCTION-SPEC.md)
+
+One spec phase per session; the diff is shown before any commit; nothing outside the phase changes. Open decisions D1–D6 use the spec's defaults unless you answer them.
+
+- [x] **Phase 1 — HF provider** (2026-12-11, not committed yet: waiting for diff approval). `LLM_PROVIDER=hf` + `HF_BASE_URL` / `HF_API_KEY` / `HF_MODEL` (+ `HF_IMAGES`) send cluster names and design.md to an OpenAI-compatible HF endpoint; per-image analysis stays on the first of Claude/Groq/Gemini with a key, which is also the fallback (endpoint error, or any HF value missing). `llm.routes()` / `Route`; `structured(route=…)` is a single call, without it the chain is tried in order. JSON-schema mode first; an endpoint that refuses it (400/422) gets the schema in the prompt for the rest of the process; `<think>` and code fences stripped; one retry on bad JSON. Large prompt budget on hf; Groq batching follows the route actually running. Pooled httpx client, 10 s connect / 180 s read. Worker tests 57/57 (8 new, mock endpoint). Not tested against a real endpoint (none set up yet).
+- [ ] Phase 2 — Reliability layer (timeouts, retries + Retry-After, rate limiter, circuit breaker, idempotency, HF warm-up). Async HTTP and SSE streaming from §3.7 land in Phases 2/4.
+- [ ] Phases 3–15: see the spec §5.
+
 ## How the pieces fit
 
 - Extension / web uploads → `POST /api/captures` (bearer token or cookie) → Storage + `references` row → `analyze` job.

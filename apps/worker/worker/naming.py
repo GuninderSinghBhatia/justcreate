@@ -34,7 +34,7 @@ def name_clusters(settings: Settings, groups: list[dict], existing_names: list[s
     """`groups`: [{"tags": [[...], ...], "captions": [...]}]. Returns (name, summary) per group."""
     if not groups:
         return []
-    if not settings.provider:
+    if not settings.provider_for("naming"):
         return [(fallback_name(g["tags"]), None) for g in groups]
 
     lines = []

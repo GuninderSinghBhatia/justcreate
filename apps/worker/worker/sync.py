@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import hmac
 import io
 import ipaddress
 import json
@@ -313,13 +314,15 @@ SYNC_HEADER = "x-justcreate-sync"
 KEEPALIVE_SECONDS = 15.0
 
 
-def mount(app: Any, sync: SyncService, keepalive: float = KEEPALIVE_SECONDS) -> None:
+def mount(app: Any, sync: SyncService, keepalive: float = KEEPALIVE_SECONDS, token: str | None = None) -> None:
     """POST /sync (one capture message → its ack) and GET /events (store events, server-sent).
 
     For this machine only: the Host header must be a loopback name (a page that rebinds its own
     domain to 127.0.0.1 still sends its domain), and /sync needs the X-JustCreate-Sync: 1 header,
     which a web page can't add to a cross-origin request without a CORS preflight this app never
-    answers. The native messaging host (Phase 7) is what calls it."""
+    answers. The native messaging host (Phase 7) is what calls it. With `token` (the desktop app: a
+    random value per run, written to app.json for the host) the header must carry that token instead
+    of "1", so only something that can read the user's files can post captures."""
     def local_only(request: Request) -> None:
         host = urlsplit("//" + (request.headers.get("host") or "")).hostname
         if host not in LOOPBACK_HOSTS:
@@ -328,7 +331,8 @@ def mount(app: Any, sync: SyncService, keepalive: float = KEEPALIVE_SECONDS) -> 
     @app.post("/sync")
     async def sync_capture(request: Request) -> dict:
         local_only(request)
-        if request.headers.get(SYNC_HEADER) != "1":
+        sent = (request.headers.get(SYNC_HEADER) or "").encode("latin-1", "replace")
+        if not hmac.compare_digest(sent, (token or "1").encode("utf-8")):
             raise HTTPException(403, f"missing {SYNC_HEADER} header")
         declared = request.headers.get("content-length")
         if declared and declared.isdigit() and int(declared) > sync.max_message:

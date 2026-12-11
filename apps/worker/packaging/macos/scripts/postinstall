@@ -1,0 +1,18 @@
+#!/bin/sh
+# Runs as root after the pkg copies JustCreate.app to /Applications. Registration is per user, so it
+# runs as the logged-in (console) user: host manifests for Chrome and Edge, external install, LaunchAgent.
+# Then (re)starts the app through its LaunchAgent. An update runs this again: idempotent.
+APP="/Applications/JustCreate.app/Contents/MacOS/JustCreate"
+CONSOLE_USER=$(stat -f%Su /dev/console)
+if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = "root" ] || [ "$CONSOLE_USER" = "loginwindow" ]; then
+  echo "no user logged in: JustCreate registers itself the first time it is opened"
+  exit 0
+fi
+USER_ID=$(id -u "$CONSOLE_USER")
+USER_HOME=$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory | awk '{print $2}')
+
+sudo -u "$CONSOLE_USER" -H "$APP" register || echo "JustCreate register failed"
+AGENT="$USER_HOME/Library/LaunchAgents/com.justcreate.app.plist"
+launchctl bootout "gui/$USER_ID/com.justcreate.app" 2>/dev/null || true
+[ -f "$AGENT" ] && launchctl bootstrap "gui/$USER_ID" "$AGENT" || true
+exit 0

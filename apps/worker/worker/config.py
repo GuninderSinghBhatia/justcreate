@@ -118,11 +118,12 @@ class Settings:
         )
 
 
-def load_settings() -> Settings:
+def load_settings(require_supabase: bool = True) -> Settings:
+    """require_supabase=False: the desktop app, which keeps everything local and never calls Supabase."""
     env = _env()
-    url = env.get("SUPABASE_URL") or env.get("NEXT_PUBLIC_SUPABASE_URL")
-    key = env.get("SUPABASE_SECRET_KEY")
-    if not url or not key:
+    url = env.get("SUPABASE_URL") or env.get("NEXT_PUBLIC_SUPABASE_URL") or ""
+    key = env.get("SUPABASE_SECRET_KEY") or ""
+    if require_supabase and (not url or not key):
         raise SystemExit("Missing SUPABASE_URL / SUPABASE_SECRET_KEY (see apps/worker/.env.example)")
     return Settings(
         supabase_url=url.rstrip("/"),

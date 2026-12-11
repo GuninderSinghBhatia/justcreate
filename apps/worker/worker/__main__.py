@@ -8,6 +8,9 @@
     uv run python -m worker retry <job id> ... | --all   # put failed (dead-letter) jobs back
     uv run python -m worker boards     # the local store's boards (desktop app)
     uv run python -m worker export <board> <folder | file.zip> [--zip]   # a board, images + board.json
+    uv run python -m worker app        # the desktop app (local only, no Supabase)
+    uv run python -m worker native-host   # what the browser starts (stdin/stdout); see native_host.py
+    uv run python -m worker register --dev [--dry-run] | unregister --dev   # browsers → this checkout
 """
 
 from __future__ import annotations
@@ -196,7 +199,28 @@ def evaluate() -> None:
         db.close()
 
 
+def desktop_app() -> None:
+    from .desktop import main
+
+    raise SystemExit(main())
+
+
+def native_host() -> None:
+    from .native_host import main
+
+    main()
+
+
+def register() -> None:
+    from .install import main
+
+    raise SystemExit(main(sys.argv[1:]))
+
+
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else "serve"
+    if command in ("app", "native-host", "register", "unregister"):  # no Supabase settings needed
+        {"app": desktop_app, "native-host": native_host, "register": register, "unregister": register}[command]()
+        raise SystemExit(0)
     {"serve": serve, "once": once, "eval": evaluate, "reanalyze": reanalyze, "queue": queue_status,
      "retry": retry, "boards": boards, "export": export}.get(command, serve)()

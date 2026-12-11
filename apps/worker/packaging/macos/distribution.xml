@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>JustCreate</title>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+    <domains enable_localSystem="true"/>
+    <choices-outline>
+        <line choice="default"/>
+    </choices-outline>
+    <choice id="default" title="JustCreate">
+        <pkg-ref id="com.justcreate.app"/>
+    </choice>
+    <pkg-ref id="com.justcreate.app" version="@VERSION@" onConclusion="none">JustCreate-component.pkg</pkg-ref>
+</installer-gui-script>

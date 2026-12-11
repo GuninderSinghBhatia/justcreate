@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 import numpy as np
 from PIL import Image
 
-from . import vision
+from . import reliability, vision
 from .cluster import filter_known, similarity, style_groups, suggest_from_similarity
 from .config import Settings
 from .db import Supabase, in_list, owned_path
@@ -93,7 +93,8 @@ class Worker:
         beat = threading.Thread(target=heartbeat, daemon=True)
         beat.start()
         try:
-            self._run_once(job)
+            with reliability.job(job["id"]):  # LLM idempotency keys: stable across this job's attempts
+                self._run_once(job)
         finally:
             stop.set()
 
@@ -105,7 +106,7 @@ class Worker:
                 self.cluster(job["user_id"], job["board_id"])
             elif job["kind"] == "spec":
                 self._wait_for_analyses(job["board_id"])
-                run_spec_job(self.settings, self.db, job["user_id"], job["board_id"], job.get("params") or {})
+                run_spec_job(self.settings, self.db, job["user_id"], job["board_id"], job.get("params") or {}, job["id"])
             self._finish(job, {"status": "done", "error": None})
             log.info("job %s %s done", job["kind"], job["id"])
         except Defer as wait:

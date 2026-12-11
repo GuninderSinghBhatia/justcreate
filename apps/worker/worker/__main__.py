@@ -17,6 +17,7 @@ import time
 from .config import load_settings
 from .db import Supabase
 from .jobs import Worker
+from .llm import warm_up
 
 REQUEUE_SECONDS = 3600
 
@@ -60,6 +61,9 @@ def serve() -> None:
             wake.clear()
 
     threading.Thread(target=loop, daemon=True, name="jobs").start()
+    if settings.provider_for("spec") == "hf":
+        # A scaled-to-zero endpoint takes minutes to wake: start that now, not on the first design.md.
+        threading.Thread(target=warm_up, args=(settings,), daemon=True, name="hf-warmup").start()
     log.info("LLM provider: %s (%s); names + design.md: %s", settings.provider or "none — metadata/colour tags",
              settings.analysis_model_name, settings.provider_for("spec") or "none")
     if settings.llm_provider == "hf" and not settings.hf_ready:

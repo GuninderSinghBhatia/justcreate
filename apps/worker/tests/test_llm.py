@@ -146,12 +146,13 @@ def test_hf_error_falls_back_to_current_provider(endpoint, monkeypatch):
         return Names(name="From Groq", summary="fallback")
 
     monkeypatch.setattr(llm, "_groq", fake_groq)
-    assert structured(HF, "spec", "sys", "hi", Names).name == "From Groq"
+    once = replace(HF, llm_max_retries=0)  # retries are test_reliability's; here only the fallback
+    assert structured(once, "spec", "sys", "hi", Names).name == "From Groq"
     assert calls == ["openai/gpt-oss"]
     # An explicit route is one call: the caller (spec._with_fallback) owns the chain.
     endpoint["replies"] = [(429, "rate limited")]
     with pytest.raises(llm.HFError, match="429"):
-        structured(HF, "spec", "sys", "hi", Names, route=Route("hf", "jc/qwen-ft"))
+        structured(once, "spec", "sys", "hi", Names, route=Route("hf", "jc/qwen-ft"))
     assert spec.failure_reason(["HF endpoint error 429: rate limited"]).startswith("the AI provider is rate-limiting")
 
 

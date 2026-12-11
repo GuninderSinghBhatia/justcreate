@@ -143,9 +143,17 @@ class Board:
 
 # ---------- job entry ----------
 
-def run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str, params: dict) -> None:
+def run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str, params: dict,
+                 job_id: str | None = None) -> None:
     """`params`: cluster_id (this cluster's own design.md) or cluster_ids (a board design.md focused on
-    those clusters), and section (rewrite one section of the latest version)."""
+    those clusters), and section (rewrite one section of the latest version).
+
+    Idempotent per job: a version saved by an earlier attempt of the same job (which then failed
+    to record "done", or was reclaimed) is kept, and no second one is written."""
+    if job_id and db.select("design_specs", {"board_id": f"eq.{board_id}", "sources->>job_id": f"eq.{job_id}",
+                                             "select": "version", "limit": "1"}):
+        log.info("spec job %s already saved its version; not writing another", job_id)
+        return
     scope = params.get("cluster_id")
     board = load_board(db, user_id, board_id, params.get("cluster_ids") or [], scope)
     if not board.refs:
@@ -171,7 +179,7 @@ def run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str, 
         markdown = assemble(board, {k: clean_body(v, board, TITLE[k]) for k, v in sections.items()})
     markdown = with_reference_map(markdown, board)
     save_version(db, user_id, board_id, markdown, kind, {
-        **extra, **({"cluster_id": scope} if scope else {}), "model": model, "cluster_ids": params.get("cluster_ids") or [],
+        **extra, **({"job_id": job_id} if job_id else {}), **({"cluster_id": scope} if scope else {}), "model": model, "cluster_ids": params.get("cluster_ids") or [],
         "cited": sorted({board.long[s] for s in CITE.findall(markdown) if s in board.long}),
     })
 

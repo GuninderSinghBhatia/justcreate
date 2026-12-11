@@ -7,9 +7,10 @@ needs ANTHROPIC_API_KEY added to apps/worker/.env (or the shell).
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
+PROVIDERS = ("anthropic", "groq", "gemini", "hf")
 _HERE = Path(__file__).resolve()
 # Repo root in the monorepo (apps/worker/worker/config.py → 3 up). In a container there is no
 # monorepo, so fall back to env vars only.
@@ -64,6 +65,16 @@ class Settings:
     hf_api_key: str | None = None
     hf_model: str | None = None
     hf_images: bool = False  # HF_IMAGES=1: the endpoint's model takes images (key references for design.md)
+    # Reliability layer (worker/reliability.py), around every LLM call.
+    llm_max_retries: int = 4  # retries after the first try, on 429 / 5xx / timeouts only
+    llm_retry_max_wait: float = 60.0  # longest single wait; a longer Retry-After fails at once (→ fallback)
+    llm_connect_timeout: float = 10.0
+    llm_read_timeout: float = 180.0  # writing design.md can take minutes
+    breaker_failures: int = 3  # failed calls in a row that open a provider's circuit
+    breaker_cooldown: float = 60.0  # seconds open before one probe call is let through
+    # provider → (requests/min, tokens/min); 0 = no limit. From <PROVIDER>_RPM / <PROVIDER>_TPM.
+    rate_limits: dict[str, tuple[int, int]] = field(default_factory=dict)
+    hf_warmup_seconds: float = 300.0  # how long the start-up ping waits for a scaled-to-zero endpoint
 
     @property
     def hf_ready(self) -> bool:
@@ -120,4 +131,13 @@ def load_settings() -> Settings:
         hf_api_key=env.get("HF_API_KEY") or None,
         hf_model=env.get("HF_MODEL") or None,
         hf_images=env.get("HF_IMAGES", "").strip().lower() in ("1", "true", "yes"),
+        llm_max_retries=int(env.get("LLM_MAX_RETRIES", "4")),
+        llm_retry_max_wait=float(env.get("LLM_RETRY_MAX_WAIT", "60")),
+        llm_connect_timeout=float(env.get("LLM_CONNECT_TIMEOUT", "10")),
+        llm_read_timeout=float(env.get("LLM_READ_TIMEOUT", "180")),
+        breaker_failures=int(env.get("BREAKER_FAILURES", "3")),
+        breaker_cooldown=float(env.get("BREAKER_COOLDOWN", "60")),
+        rate_limits={p: (int(env.get(f"{p.upper()}_RPM", "0")), int(env.get(f"{p.upper()}_TPM", "0")))
+                     for p in PROVIDERS if env.get(f"{p.upper()}_RPM") or env.get(f"{p.upper()}_TPM")},
+        hf_warmup_seconds=float(env.get("HF_WARMUP_SECONDS", "300")),
     )

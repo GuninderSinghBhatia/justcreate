@@ -19,12 +19,12 @@ import httpx
 from PIL import Image
 from pydantic import BaseModel, ValidationError
 
+from . import reliability
 from .config import Settings
 
 log = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 MAX_SIDE = 1024  # resize images before sending: cheaper, and enough detail for style analysis
-RETRY_WAITS = (3, 8)  # seconds between in-job retries on 429/5xx
 _gemini_client = None
 _groq_client = None
 
@@ -92,12 +92,24 @@ def structured(settings: Settings, task: str, system: str, text: str, schema: ty
         raise RuntimeError("no LLM provider configured")
     for n, r in enumerate(chain):
         try:
-            return _call(settings, r, task, system, text, schema, images, max_tokens)
+            return reliability.call(settings, r.provider,
+                                    lambda r=r: _call(settings, r, task, system, text, schema, images, max_tokens),
+                                    tokens=estimate_tokens(task, system, text, images, max_tokens))
         except Exception as err:  # noqa: BLE001 - outage / bad answer: the next provider may manage
             if n == len(chain) - 1:
                 raise
             log.warning("%s (%s) failed, falling back to %s: %s", r.provider, r.model, chain[n + 1].provider, str(err)[:200])
     raise AssertionError("unreachable")
+
+
+def estimate_tokens(task: str, system: str, text: str, images: list | None, max_tokens: int | None) -> int:
+    """What one request counts against a tokens/min limit: input (~4 characters a token, ~1k a
+    image) plus the output allowance, which providers like Groq count up front."""
+    return (len(system) + len(text)) // 4 + 1000 * len(images or []) + (max_tokens or (6000 if task == "spec" else 2500))
+
+
+def timeout(settings: Settings) -> httpx.Timeout:
+    return httpx.Timeout(settings.llm_read_timeout, connect=settings.llm_connect_timeout)
 
 
 def _call(settings: Settings, route: Route, task: str, system: str, text: str, schema: type[T],
@@ -120,7 +132,6 @@ def _call(settings: Settings, route: Route, task: str, system: str, text: str, s
 
 # ---------- Hugging Face (OpenAI-compatible chat completions) ----------
 
-HF_TIMEOUT = httpx.Timeout(180.0, connect=10.0)  # writing design.md can take minutes; connecting can't
 _hf_client: httpx.Client | None = None
 _hf_schema_mode: bool | None = None  # None: not known yet; False: the endpoint refused json_schema
 THINK = re.compile(r"<think>.*?(?:</think>|$)", re.S)
@@ -128,10 +139,11 @@ FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 
 
 class HFError(RuntimeError):
-    def __init__(self, status: int, body: str):
+    def __init__(self, status: int, body: str, retry_after: str | None = None):
         # The status stays in the text: spec.failure_reason reads "429", "413" and so on from it.
         super().__init__(f"HF endpoint error {status}: {body[:300]}")
         self.status = status
+        self.retry_after = retry_after  # the Retry-After header, read by reliability.retry_after
 
 
 def _hf(settings: Settings, model: str, task: str, system: str, text: str, schema: type[T], jpegs: list[bytes],
@@ -143,17 +155,17 @@ def _hf(settings: Settings, model: str, task: str, system: str, text: str, schem
     max_tokens = max_tokens or (8192 if task == "spec" else 2500)
     schema_json = strict_schema(schema)
     last: Exception | None = None
-    for _ in range(2):
+    for ask in range(2):
         try:
             if _hf_schema_mode is not False:
                 out = _hf_post(settings, model, system, text, jpegs, max_tokens, {
                     "type": "json_schema", "json_schema": {"name": schema.__name__, "schema": schema_json, "strict": True},
-                })
+                }, ask)
                 _hf_schema_mode = True
             else:
                 prompted = (f"{system}\n\nReply with one JSON object and nothing else (no prose, no code fence), "
                             f"matching this JSON schema:\n{json.dumps(schema_json, separators=(',', ':'))}")
-                out = _hf_post(settings, model, prompted, text, jpegs, max_tokens, None)
+                out = _hf_post(settings, model, prompted, text, jpegs, max_tokens, None, ask)
             return schema.model_validate_json(_json_text(out))
         except HFError as err:
             unsupported = err.status in (400, 422) and _hf_schema_mode is None and any(
@@ -171,10 +183,9 @@ def _hf(settings: Settings, model: str, task: str, system: str, text: str, schem
 
 
 def _hf_post(settings: Settings, model: str, system: str, text: str, jpegs: list[bytes], max_tokens: int,
-             response_format: dict | None) -> str:
-    global _hf_client
-    # One pooled client: keep-alive saves a TLS handshake per call.
-    _hf_client = _hf_client or httpx.Client(timeout=HF_TIMEOUT, limits=httpx.Limits(max_keepalive_connections=4))
+             response_format: dict | None, ask: int = 0) -> str:
+    """`ask`: 1 when asking again after a reply that didn't parse; a new request, so a new key."""
+    client = _hf_http(settings)
     content: str | list[dict] = text
     if jpegs:
         content = [
@@ -189,15 +200,53 @@ def _hf_post(settings: Settings, model: str, system: str, text: str, jpegs: list
     }
     if response_format:
         body["response_format"] = response_format
-    response = _hf_client.post(f"{settings.hf_base_url}/chat/completions", json=body,
-                               headers={"Authorization": f"Bearer {settings.hf_api_key}"})
+    # Same job + same request → same key on every retry (see reliability.idempotency_key).
+    key = reliability.idempotency_key("hf", model, system, text, json.dumps(response_format or {}, sort_keys=True), str(ask))
+    response = client.post(f"{settings.hf_base_url}/chat/completions", json=body,
+                           headers={"Authorization": f"Bearer {settings.hf_api_key}", "Idempotency-Key": key})
     if response.status_code >= 400:
-        raise HFError(response.status_code, response.text)
+        raise HFError(response.status_code, response.text, response.headers.get("retry-after"))
     choice = (response.json().get("choices") or [{}])[0]
     out = (choice.get("message") or {}).get("content")
     if not out:
         raise RuntimeError(f"HF model returned no output ({model}, finish={choice.get('finish_reason')})")
     return out
+
+
+def _hf_http(settings: Settings) -> httpx.Client:
+    """One pooled client: keep-alive saves a TLS handshake per call."""
+    global _hf_client
+    _hf_client = _hf_client or httpx.Client(timeout=timeout(settings), limits=httpx.Limits(max_keepalive_connections=4))
+    return _hf_client
+
+
+def warm_up(settings: Settings, sleep=time.sleep, clock=time.monotonic) -> bool:
+    """Wakes a scaled-to-zero HF endpoint at start-up with a one-token request, so the first real
+    call doesn't pay the cold start. While the endpoint is loading (503, timeouts) it asks again
+    every 10 s for up to HF_WARMUP_SECONDS. True once it answers. Not counted by the breaker."""
+    if not settings.hf_ready:
+        return False
+    deadline = clock() + settings.hf_warmup_seconds
+    body = {"model": settings.hf_model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
+    while True:
+        started = clock()
+        try:
+            response = _hf_http(settings).post(f"{settings.hf_base_url}/chat/completions", json=body,
+                                               headers={"Authorization": f"Bearer {settings.hf_api_key}"})
+            if response.status_code < 400:
+                log.info("HF endpoint is up (%.1fs)", clock() - started)
+                return True
+            err: Exception = HFError(response.status_code, response.text, response.headers.get("retry-after"))
+        except httpx.HTTPError as exc:
+            err = exc
+        if not reliability.is_transient(err):
+            log.warning("HF warm-up failed (not retrying): %s", str(err)[:200])
+            return False
+        if clock() >= deadline:
+            log.warning("HF endpoint still not up after %.0fs: %s", settings.hf_warmup_seconds, str(err)[:200])
+            return False
+        log.info("HF endpoint warming up: %s", str(err)[:120])
+        sleep(10)
 
 
 def _json_text(out: str) -> str:
@@ -212,8 +261,9 @@ def _groq(settings: Settings, model: str, task: str, system: str, text: str, sch
     from groq import Groq
 
     global _groq_client
-    # The SDK waits out 429s itself (honouring retry-after), which free-tier per-minute limits need.
-    _groq_client = _groq_client or Groq(api_key=settings.groq_api_key, max_retries=6, timeout=180)
+    # No SDK retries: reliability.call retries (honouring retry-after, which free-tier per-minute
+    # limits need) and its breaker needs to see how each call ended.
+    _groq_client = _groq_client or Groq(api_key=settings.groq_api_key, max_retries=0, timeout=timeout(settings))
     content: str | list[dict] = text
     if jpegs:
         content = [
@@ -272,7 +322,8 @@ def _claude(settings: Settings, model: str, task: str, system: str, text: str, s
         for j in jpegs
     ]
     content.append({"type": "text", "text": text})
-    response = anthropic.Anthropic(api_key=settings.anthropic_api_key).messages.parse(
+    client = anthropic.Anthropic(api_key=settings.anthropic_api_key, max_retries=0, timeout=timeout(settings))
+    response = client.messages.parse(
         model=model,
         max_tokens=16000,
         system=system,
@@ -288,24 +339,20 @@ def _claude(settings: Settings, model: str, task: str, system: str, text: str, s
 
 def _gemini(settings: Settings, model: str, system: str, text: str, schema: type[T], jpegs: list[bytes]) -> T:
     from google import genai
-    from google.genai import errors, types
+    from google.genai import types
 
     global _gemini_client
     # Keep one client: the SDK closes its HTTP client when the Client object is garbage-collected.
-    _gemini_client = _gemini_client or genai.Client(api_key=settings.gemini_api_key)
+    _gemini_client = _gemini_client or genai.Client(
+        api_key=settings.gemini_api_key,
+        # One timeout only (milliseconds); retries are reliability.call's.
+        http_options=types.HttpOptions(timeout=int(settings.llm_read_timeout * 1000)),
+    )
     parts = [types.Part.from_bytes(data=j, mime_type="image/jpeg") for j in jpegs]
     config = types.GenerateContentConfig(
         system_instruction=system, response_mime_type="application/json", response_schema=schema,
     )
-    for wait in (*RETRY_WAITS, None):
-        try:
-            response = _gemini_client.models.generate_content(model=model, contents=[*parts, text], config=config)
-            break
-        except errors.APIError as err:
-            # Overloaded / rate-limited: short in-job retries, then the caller's fallback or the queue's backoff.
-            if wait is None or err.code not in (429, 500, 503):
-                raise
-            time.sleep(wait)
+    response = _gemini_client.models.generate_content(model=model, contents=[*parts, text], config=config)
     if isinstance(response.parsed, schema):
         return response.parsed
     if response.text:

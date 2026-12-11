@@ -6,6 +6,8 @@
     uv run python -m worker reanalyze  # re-run AI analysis on fallback-tagged references
     uv run python -m worker queue      # jobs waiting / running / failed, and the failed ones
     uv run python -m worker retry <job id> ... | --all   # put failed (dead-letter) jobs back
+    uv run python -m worker boards     # the local store's boards (desktop app)
+    uv run python -m worker export <board> <folder | file.zip> [--zip]   # a board, images + board.json
 """
 
 from __future__ import annotations
@@ -59,6 +61,15 @@ def serve() -> None:
         if result == "queued":
             wake.set()
         return {"ok": result in ("queued", "already-queued"), "result": result}
+
+    if settings.local_store:
+        from .store import LocalStore
+        from .sync import SyncService, mount
+
+        store = LocalStore(settings.local_home)
+        # Backpressure from the job queue only when it is the local one (the desktop app's).
+        mount(app, SyncService(store, settings, queue=queue if settings.job_store == "sqlite" else None))
+        log.info("local store: %s (schema v%d); captures on POST /sync", store.home, store.version)
 
     def loop() -> None:
         worker = Worker(settings, db, queue)
@@ -144,6 +155,36 @@ def retry() -> None:
         db.close()
 
 
+def boards() -> None:
+    """The local store's boards (desktop app): id, image count, name."""
+    from .store import LocalStore
+
+    store = LocalStore(load_settings().local_home)
+    try:
+        for board in store.boards():
+            print(f"{board['id']}  {board['image_count']:>5} images  {board['name']}")
+    finally:
+        store.close()
+
+
+def export() -> None:
+    """python -m worker export <board id or name> <folder | file.zip> [--zip]"""
+    from .store import LocalStore, NotFound
+
+    args = [a for a in sys.argv[2:] if a != "--zip"]
+    if len(args) != 2:
+        raise SystemExit("usage: python -m worker export <board id or name> <folder | file.zip> [--zip]")
+    store = LocalStore(load_settings().local_home)
+    try:
+        board = store.find_board(args[0])
+        path = store.export_board(board["id"], args[1], as_zip=True if "--zip" in sys.argv else None)
+        log.info("exported %s to %s", board["name"], path)
+    except (NotFound, FileExistsError) as err:
+        raise SystemExit(f"export failed: {err}") from err
+    finally:
+        store.close()
+
+
 def evaluate() -> None:
     from .evaluate import report
 
@@ -158,4 +199,4 @@ def evaluate() -> None:
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else "serve"
     {"serve": serve, "once": once, "eval": evaluate, "reanalyze": reanalyze, "queue": queue_status,
-     "retry": retry}.get(command, serve)()
+     "retry": retry, "boards": boards, "export": export}.get(command, serve)()

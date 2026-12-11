@@ -85,6 +85,10 @@ class Settings:
     # Response cache (worker/cache.py). None (the default here, so tests run uncached) = off.
     llm_cache_path: str | None = None
     llm_cache_ttl_days: float = 30.0  # 0 = off
+    # Local storage + sync service (worker/store.py, worker/sync.py), for the desktop app.
+    local_home: str = str(Path.home() / "JustCreate")  # JUSTCREATE_HOME: justcreate.db + library/
+    local_store: bool = False  # LOCAL_STORE=1: `serve` takes captures on POST /sync and streams GET /events
+    sync_max_image_bytes: int = 50_000_000  # SYNC_MAX_IMAGE_MB
 
     @property
     def hf_ready(self) -> bool:
@@ -156,5 +160,8 @@ def load_settings() -> Settings:
         worker_concurrency=max(1, int(env.get("WORKER_CONCURRENCY", "2"))),
         llm_cache_path=env.get("LLM_CACHE_PATH") or str(Path.home() / "JustCreate" / "llm_cache.db"),
         llm_cache_ttl_days=float(env.get("LLM_CACHE_TTL_DAYS", "30")),
+        local_home=str(Path(env.get("JUSTCREATE_HOME") or Path.home() / "JustCreate").expanduser()),
+        local_store=env.get("LOCAL_STORE", "").strip().lower() in ("1", "true", "yes"),
+        sync_max_image_bytes=int(float(env.get("SYNC_MAX_IMAGE_MB", "50")) * 1_000_000),
         llm_concurrency={p: int(env.get(f"{p.upper()}_CONCURRENCY") or env.get("LLM_CONCURRENCY") or "2") for p in PROVIDERS},
     )

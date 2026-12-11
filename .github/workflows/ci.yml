@@ -23,6 +23,8 @@ jobs:
         run: npm run lint -w web
       - name: Type-check extension
         run: npm run compile -w extension
+      - name: Test extension
+        run: npm test -w extension
       - name: Build extension
         run: npm run build -w extension
       - name: Build MCP server

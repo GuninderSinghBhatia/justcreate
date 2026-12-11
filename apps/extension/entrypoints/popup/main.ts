@@ -1,5 +1,6 @@
 import { APP_URL } from '../../lib/config';
 import type { BackgroundRequest, ScreenshotMode, StatusResponse } from '../../lib/messages';
+import type { Settings, Target } from '../../lib/settings';
 import { isX } from '../../lib/adapters/x';
 import { isYouTube } from '../../lib/adapters/youtube';
 
@@ -8,10 +9,21 @@ const ask = <T>(message: BackgroundRequest) => browser.runtime.sendMessage(messa
 
 async function render() {
   const status = await ask<StatusResponse>({ kind: 'status' });
-  $('disconnected').hidden = status.connected;
-  $('connected').hidden = !status.connected;
+  const desktop = status.settings.target === 'desktop';
+  // The desktop app needs no account: captures go to this computer.
+  const ready = desktop || status.connected;
+  $('disconnected').hidden = ready;
+  $('connected').hidden = !ready;
+  $('account').hidden = desktop;
   $('email').textContent = status.email ?? '';
-  renderQueue(status.queued);
+  $<HTMLSelectElement>('target').value = status.settings.target;
+  $<HTMLInputElement>('hover').checked = status.settings.hoverButton;
+
+  const line = $('desktop-status');
+  line.hidden = !desktop;
+  line.textContent = status.desktopText ?? '';
+  line.dataset.tone = status.desktop?.state === 'connected' ? 'ok' : status.desktop?.state === 'unknown' ? '' : 'error';
+  renderQueue(status.queued, desktop);
 }
 
 /** Runs once per popup: buttons get one listener each (re-adding them would save twice per click). */
@@ -28,6 +40,13 @@ async function init() {
       ? 'X post detected: saves the post text, author, media and a screenshot.'
       : 'Saves the URL, title, preview image and a full-page screenshot.';
 
+  const change = (c: Partial<Settings>) => ask<Settings>({ kind: 'settings', change: c });
+  $<HTMLSelectElement>('target').addEventListener('change', async (e) => {
+    await change({ target: (e.target as HTMLSelectElement).value as Target });
+    await render();
+  });
+  $<HTMLInputElement>('hover').addEventListener('change', (e) => void change({ hoverButton: (e.target as HTMLInputElement).checked }));
+
   $('connect').addEventListener('click', () => {
     void browser.tabs.create({ url: `${APP_URL}/connect` });
     window.close();
@@ -40,7 +59,7 @@ async function init() {
 
   $('retry').addEventListener('click', async () => {
     await ask({ kind: 'retryQueue' });
-    renderQueue((await ask<StatusResponse>({ kind: 'status' })).queued);
+    await render();
   });
 
   const note = () => $<HTMLTextAreaElement>('note').value.trim();
@@ -61,9 +80,10 @@ async function init() {
 }
 
 
-function renderQueue(count: number) {
+function renderQueue(count: number, desktop: boolean) {
   $('queue').hidden = count === 0;
-  $('queue-count').textContent = `${count} capture${count === 1 ? '' : 's'} waiting to upload.`;
+  const where = desktop ? 'for the desktop app' : 'to upload';
+  $('queue-count').textContent = `${count} capture${count === 1 ? '' : 's'} waiting ${where}.`;
 }
 
 void init();

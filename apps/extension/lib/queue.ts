@@ -1,16 +1,32 @@
 import type { CapturePayload } from '@justcreate/shared';
+import type { DesktopCapture } from './native/protocol';
 
-/** Captures that failed to upload, kept in IndexedDB (Blobs survive there) until a retry succeeds. */
-export interface QueuedCapture {
+interface QueuedBase {
   id: string;
+  attempts: number;
+  createdAt: number;
+  /** Not retried before this time (ms). Unset: on the next pass. */
+  nextAttemptAt?: number;
+}
+
+/** A capture for the web account. Rows from before the desktop app have no `target`. */
+export interface WebQueued extends QueuedBase {
+  target?: 'web';
   payload: CapturePayload;
   file?: Blob;
   thumbnail?: Blob;
-  attempts: number;
-  createdAt: number;
   /** Account (email) that made the capture: it is only ever uploaded into that account. */
   owner?: string;
 }
+
+/** A capture for the desktop app, kept until the app acks it. */
+export interface DesktopQueued extends QueuedBase {
+  target: 'desktop';
+  capture: DesktopCapture;
+}
+
+/** Captures that failed to upload, kept in IndexedDB (Blobs survive there) until a retry succeeds. */
+export type QueuedCapture = WebQueued | DesktopQueued;
 
 const DB = 'justcreate';
 const STORE = 'queue';
@@ -41,3 +57,5 @@ export const enqueue = (item: QueuedCapture) => tx('readwrite', (s) => s.put(ite
 export const dequeue = (id: string) => tx('readwrite', (s) => s.delete(id));
 export const listQueue = () => tx<QueuedCapture[]>('readonly', (s) => s.getAll());
 export const queueSize = () => tx<number>('readonly', (s) => s.count());
+
+export const isDesktop = (item: QueuedCapture): item is DesktopQueued => item.target === 'desktop';

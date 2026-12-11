@@ -1,7 +1,7 @@
 import { sendCapture, type CapturePayload, type CaptureResult } from '@justcreate/shared';
 import { getAccessToken, getSession } from './auth';
 import { APP_URL } from './config';
-import { dequeue, enqueue, listQueue } from './queue';
+import { dequeue, enqueue, isDesktop, listQueue, type WebQueued } from './queue';
 
 export type UploadResult =
   | { status: 'saved' }
@@ -60,7 +60,9 @@ export async function flushQueue(): Promise<number> {
   // Only the connected account's captures: on a shared browser, someone else's offline captures
   // wait for them to connect again instead of landing in this library.
   const me = (await getSession())?.email;
-  const items = (await listQueue()).filter((i) => !i.owner || i.owner === me).sort((a, b) => a.createdAt - b.createdAt);
+  const items = (await listQueue())
+    .filter((i): i is WebQueued => !isDesktop(i) && (!i.owner || i.owner === me))
+    .sort((a, b) => a.createdAt - b.createdAt);
   let saved = 0;
   for (const item of items) {
     try {

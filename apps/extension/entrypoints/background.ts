@@ -1,5 +1,9 @@
 import { imageUrlCandidates, type CapturePayload } from '@justcreate/shared';
 import { flushQueue, upload, type UploadResult } from '../lib/api';
+import { createDesktopSync, describeState } from '../lib/desktop';
+import { DesktopClient, type DesktopState } from '../lib/native/client';
+import { HOST_NAME, type DesktopCapture } from '../lib/native/protocol';
+import { getSettings, setSettings } from '../lib/settings';
 import { getSession, setSession } from '../lib/auth';
 import { APP_URL } from '../lib/config';
 import type {
@@ -9,6 +13,7 @@ import type {
   FullPageInfo,
   PageInfo,
   Rect,
+  SaveImageRequest,
   ScreenshotMode,
   StatusResponse,
 } from '../lib/messages';
@@ -30,7 +35,19 @@ const MENU = {
 const X_PATTERNS = ['https://x.com/*', 'https://twitter.com/*', 'https://mobile.x.com/*'];
 const YOUTUBE_PATTERNS = ['https://www.youtube.com/*', 'https://m.youtube.com/*', 'https://youtu.be/*'];
 
+// Made in main(): WXT imports this module at build time, where there is no browser.
+let desktopClient: DesktopClient;
+let desktop: ReturnType<typeof createDesktopSync>;
+
 export default defineBackground(() => {
+  desktopClient = new DesktopClient({
+    connect: () => browser.runtime.connectNative(HOST_NAME),
+    lastError: () => browser.runtime.lastError?.message,
+    extensionVersion: browser.runtime.getManifest().version,
+    onState: () => void updateBadge(),
+  });
+  desktop = createDesktopSync(desktopClient);
+
   browser.runtime.onInstalled.addListener(() => {
     browser.contextMenus.removeAll(() => {
       const add = (props: Browser.contextMenus.CreateProperties) => browser.contextMenus.create(props);
@@ -46,6 +63,10 @@ export default defineBackground(() => {
   });
 
   browser.runtime.onStartup.addListener(() => void retryQueue());
+  // A fresh service worker knows nothing about the app: ask, so the badge tells the truth.
+  void getSettings().then((settings) => {
+    if (settings.target === 'desktop') void desktopClient.check();
+  });
   browser.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === 'retry-queue') void retryQueue();
   });
@@ -81,7 +102,18 @@ export default defineBackground(() => {
     if (command === 'screenshot-region') void guarded(tab, () => saveScreenshot(tab, 'region'));
   });
 
-  browser.runtime.onMessage.addListener((message: BackgroundRequest, sender, sendResponse) => {
+  browser.runtime.onMessage.addListener((message: BackgroundRequest | SaveImageRequest, sender, sendResponse) => {
+    // The hover button: from our own content script in a tab (it only fires on real clicks).
+    if (message.kind === 'saveImage') {
+      const tab = sender.tab;
+      if (sender.id !== browser.runtime.id || !tab?.id || typeof message.srcUrl !== 'string') {
+        sendResponse({ error: 'Not allowed' });
+        return false;
+      }
+      void guarded(tab, () => saveImage(tab, message.srcUrl, message.altText ?? null));
+      sendResponse({ ok: true });
+      return false;
+    }
     // A session is only taken from our own content script on the app's /connect page: content
     // scripts run inside web pages, so any other sender could plant a session of its choosing.
     if (message.kind === 'connected' ? !fromConnectPage(sender) : !fromExtensionPage(sender)) {
@@ -94,7 +126,7 @@ export default defineBackground(() => {
 
   // Test hook for automated browser tests (context menus can't be clicked by automation).
   if (import.meta.env.MODE === 'development') {
-    Object.assign(globalThis, { __justcreate: { saveImage, saveDetected, saveScreenshot, retryQueue } });
+    Object.assign(globalThis, { __justcreate: { saveImage, saveDetected, saveScreenshot, retryQueue, handlePopup } });
   }
 });
 
@@ -113,10 +145,15 @@ async function handlePopup(message: BackgroundRequest): Promise<unknown> {
   switch (message.kind) {
     case 'status': {
       const session = await getSession();
+      const settings = await getSettings();
+      const state = settings.target === 'desktop' ? await desktopClient.check() : undefined;
       return {
         connected: Boolean(session),
         email: session?.email,
         queued: await queueSize(),
+        settings,
+        desktop: state,
+        desktopText: state && describeState(state),
       } satisfies StatusResponse;
     }
     case 'connected':
@@ -127,7 +164,13 @@ async function handlePopup(message: BackgroundRequest): Promise<unknown> {
       await setSession(null);
       return { ok: true };
     case 'retryQueue':
-      return { saved: await retryQueue() };
+      return { saved: await retryQueue(true) };
+    case 'settings': {
+      const settings = await setSettings(message.change);
+      if (settings.target !== 'desktop') desktopClient.close();
+      await updateBadge();
+      return settings;
+    }
     case 'savePage': {
       const tab = await browser.tabs.get(message.tabId);
       void guarded(tab, () => saveDetected(tab, 'auto', message.note));
@@ -143,7 +186,9 @@ async function handlePopup(message: BackgroundRequest): Promise<unknown> {
 
 // ---------- capture flows ----------
 
-async function saveImage(tab: Tab, srcUrl: string) {
+async function saveImage(tab: Tab, srcUrl: string, altText?: string | null) {
+  // From the context menu: the content script knows which image was right-clicked.
+  if (altText === undefined) altText = await send<string | null>(tab, { kind: 'imageAlt', srcUrl }).catch(() => null);
   const file = await fetchImage(srcUrl, tab.url);
   const size = file ? await imageSize(file) : undefined;
   const payload: CapturePayload = {
@@ -153,9 +198,9 @@ async function saveImage(tab: Tab, srcUrl: string) {
     title: tab.title,
     // The server retries the download if the extension couldn't read the image.
     remoteFileUrl: file || srcUrl.startsWith('data:') ? undefined : srcUrl,
-    metadata: { pageTitle: tab.title, ...size },
+    metadata: { pageTitle: tab.title, altText: altText || undefined, ...size },
   };
-  await finish(tab, await upload(payload, file ?? undefined), 'Image saved');
+  await finish(tab, await deliver(payload, file ?? undefined, undefined, altText ?? undefined), 'Image saved');
 }
 
 async function saveDetected(tab: Tab, mode: 'auto' | 'tweet' | 'video', note?: string) {
@@ -183,7 +228,7 @@ async function saveDetected(tab: Tab, mode: 'auto' | 'tweet' | 'video', note?: s
   }
 
   const label = payload.type === 'video' ? 'Video saved' : payload.type === 'tweet' ? 'Post saved' : 'Page saved';
-  await finish(tab, await upload(payload, file ?? undefined, thumbnail), label);
+  await finish(tab, await deliver(payload, file ?? undefined, thumbnail), label);
 }
 
 async function saveScreenshot(tab: Tab, mode: ScreenshotMode, note?: string) {
@@ -212,7 +257,7 @@ async function saveScreenshot(tab: Tab, mode: ScreenshotMode, note?: string) {
       ...(await imageSize(file)),
     },
   };
-  await finish(tab, await upload(payload, file), 'Screenshot saved');
+  await finish(tab, await deliver(payload, file), 'Screenshot saved');
 }
 
 function fullPage(tab: Tab) {
@@ -222,6 +267,32 @@ function fullPage(tab: Tab) {
     hideFixed: () => send<void>(tab, { kind: 'fullpage:hideFixed' }),
     end: () => send<void>(tab, { kind: 'fullpage:end' }),
   });
+}
+
+// ---------- delivery ----------
+
+/** Sends a capture where the settings say: the web account, or the desktop app. */
+async function deliver(payload: CapturePayload, file?: Blob, thumbnail?: Blob, altText?: string): Promise<UploadResult> {
+  const { target } = await getSettings();
+  const result = target === 'desktop' ? await desktop.save(toDesktopCapture(payload, file, altText)) : await upload(payload, file, thumbnail);
+  await updateBadge();
+  return result;
+}
+
+/** The app stores one image per capture: the file if there is one (for pages, the full-page shot), else its URL. */
+function toDesktopCapture(payload: CapturePayload, file?: Blob, altText?: string): DesktopCapture {
+  const imageUrl = file ? undefined : (payload.remoteFileUrl ?? (payload.type === 'image' ? payload.sourceUrl : undefined));
+  return {
+    id: crypto.randomUUID(),
+    file,
+    imageUrl,
+    pageUrl: payload.pageUrl,
+    pageTitle: payload.title,
+    altText,
+    capturedAt: new Date().toISOString(),
+    note: payload.note,
+    captureType: payload.type,
+  };
 }
 
 // ---------- helpers ----------
@@ -322,11 +393,32 @@ async function notify(tab: Tab, text: string, tone: 'ok' | 'warn' | 'error') {
   }
 }
 
-async function retryQueue() {
-  if (!(await getSession())) return 0;
-  const saved = await flushQueue();
-  const left = await queueSize();
-  await browser.action.setBadgeText({ text: left ? String(left) : '' });
+/** Resends what's waiting: web captures when signed in, desktop captures that are due (all with `force`). */
+async function retryQueue(force = false) {
+  let saved = (await getSession()) ? await flushQueue() : 0;
+  saved += await desktop.flush({ force });
+  await updateBadge();
   return saved;
+}
+
+const BADGE = { connected: '#15803d', queued: '#b45309', error: '#b91c1c' };
+
+/** Toolbar badge: desktop app connected (●) / captures waiting (n) / desktop app problem (!). */
+async function updateBadge() {
+  const [{ target }, queued] = await Promise.all([getSettings(), queueSize()]);
+  const set = async (text: string, color: string, title: string) => {
+    await browser.action.setBadgeBackgroundColor({ color });
+    await browser.action.setBadgeText({ text });
+    await browser.action.setTitle({ title });
+  };
+  const waiting = `${queued} capture${queued === 1 ? '' : 's'} waiting`;
+  if (target === 'web') return set(queued ? String(queued) : '', BADGE.queued, queued ? `JustCreate: ${waiting}` : 'JustCreate');
+
+  const state: DesktopState = desktopClient.state;
+  const broken = state.state === 'not_installed' || state.state === 'incompatible';
+  if (broken || (state.state === 'unreachable' && !queued)) return set('!', BADGE.error, `JustCreate: ${describeState(state)}`);
+  if (queued) return set(String(queued), BADGE.queued, `JustCreate: ${waiting}. ${describeState(state)}`);
+  if (state.state === 'connected') return set('●', BADGE.connected, `JustCreate: ${describeState(state)}`);
+  return set('', BADGE.connected, 'JustCreate');
 }
 

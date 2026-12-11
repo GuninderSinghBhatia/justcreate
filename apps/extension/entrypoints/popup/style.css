@@ -140,3 +140,34 @@ footer {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.settings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.check {
+  cursor: pointer;
+}
+
+.check input {
+  margin: 0;
+}
+
+.status {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.status[data-tone='ok'] {
+  color: #15803d;
+}
+
+.status[data-tone='error'] {
+  color: #b91c1c;
+}

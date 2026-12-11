@@ -41,6 +41,7 @@ export type ContentRequest =
   | { kind: 'ping' }
   | { kind: 'toast'; text: string; tone: 'ok' | 'warn' | 'error' }
   | { kind: 'pageInfo' }
+  | { kind: 'imageAlt'; srcUrl: string }
   | { kind: 'detect'; mode: 'auto' | 'tweet' | 'video' }
   | { kind: 'selectRegion' }
   | { kind: 'fullpage:start' }
@@ -57,10 +58,22 @@ export type BackgroundRequest =
   | { kind: 'screenshot'; mode: ScreenshotMode; note?: string; tabId: number }
   | { kind: 'retryQueue' }
   | { kind: 'disconnect' }
+  | { kind: 'settings'; change: Partial<import('./settings').Settings> }
   | { kind: 'connected'; session: import('@justcreate/shared').ExtensionSession };
 
 export interface StatusResponse {
   connected: boolean;
   email?: string;
   queued: number;
+  settings: import('./settings').Settings;
+  /** Only when the target is the desktop app: what the handshake said. */
+  desktop?: import('./native/client').DesktopState;
+  desktopText?: string;
+}
+
+/** Content script → background: the hover button over an image was clicked. */
+export interface SaveImageRequest {
+  kind: 'saveImage';
+  srcUrl: string;
+  altText?: string;
 }

@@ -1,8 +1,10 @@
-import type { ContentRequest, Detection, FullPageInfo } from '../lib/messages';
+import type { ContentRequest, Detection, FullPageInfo, SaveImageRequest } from '../lib/messages';
 import { detectPage, pageInfo } from '../lib/adapters/page';
 import { detectX, isX } from '../lib/adapters/x';
 import { detectYouTube, isYouTube } from '../lib/adapters/youtube';
+import { installHoverButton } from '../lib/hover';
 import { selectRegion, toast } from '../lib/overlay';
+import { watchSettings } from '../lib/settings';
 
 export default defineContentScript({
   matches: ['<all_urls>'],
@@ -17,6 +19,15 @@ export default defineContentScript({
     document.addEventListener('contextmenu', (e) => (contextTarget = e.target as Element), true);
 
     const fullPage = createFullPageState();
+
+    // Top frame only: one button per tab, and frames' images are usually ads.
+    if (window === window.top) {
+      const hover = installHoverButton((img) => {
+        const message: SaveImageRequest = { kind: 'saveImage', srcUrl: img.currentSrc || img.src, altText: img.alt || undefined };
+        void browser.runtime.sendMessage(message).catch(() => undefined);
+      });
+      watchSettings((settings) => hover.setEnabled(settings.hoverButton));
+    }
 
     browser.runtime.onMessage.addListener((message: ContentRequest, _sender, sendResponse) => {
       handle(message)
@@ -34,6 +45,8 @@ export default defineContentScript({
           return;
         case 'pageInfo':
           return pageInfo();
+        case 'imageAlt':
+          return imageAlt(message.srcUrl);
         case 'detect':
           return detect(message.mode);
         case 'selectRegion':
@@ -47,6 +60,14 @@ export default defineContentScript({
         case 'fullpage:end':
           return fullPage.end();
       }
+    }
+
+    /** Alt text of the right-clicked image (or, failing that, of any image with that address). */
+    function imageAlt(srcUrl: string): string | null {
+      const matches = (img: HTMLImageElement) => img.currentSrc === srcUrl || img.src === srcUrl;
+      if (contextTarget instanceof HTMLImageElement && matches(contextTarget)) return contextTarget.alt || null;
+      const img = Array.from(document.images).find(matches);
+      return img?.alt || null;
     }
 
     async function detect(mode: 'auto' | 'tweet' | 'video'): Promise<Detection> {

@@ -12,6 +12,18 @@
       <a id="board" href="#" target="_blank">Board ↗</a>
     </header>
 
+    <div class="settings">
+      <label class="field">
+        Save to
+        <select id="target">
+          <option value="web">Web account</option>
+          <option value="desktop">Desktop app</option>
+        </select>
+      </label>
+      <label class="field check"><input type="checkbox" id="hover" /> Save button on images</label>
+      <p class="status" id="desktop-status" hidden></p>
+    </div>
+
     <section id="disconnected" hidden>
       <p>Connect the extension to your account to start saving.</p>
       <button id="connect" class="primary">Connect</button>
@@ -31,7 +43,7 @@
         <span id="queue-count"></span>
         <button id="retry" class="link">Retry now</button>
       </p>
-      <footer>
+      <footer id="account">
         <span id="email"></span>
         <button id="disconnect" class="link">Disconnect</button>
       </footer>

@@ -5,7 +5,8 @@ export default defineConfig({
     name: 'JustCreate',
     description: 'Save images, screenshots, videos, posts and pages to your JustCreate library.',
     // Minimal set: <all_urls> host access already covers tab URLs, screenshots and script injection.
-    permissions: ['contextMenus', 'storage', 'scripting', 'alarms'],
+    // nativeMessaging: the desktop app's host (com.justcreate.app), when captures go there.
+    permissions: ['contextMenus', 'storage', 'scripting', 'alarms', 'nativeMessaging'],
     // Needed to read images across sites, take screenshots without a click, and reach the API.
     host_permissions: ['<all_urls>'],
     action: { default_title: 'JustCreate' },

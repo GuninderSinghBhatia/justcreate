@@ -3,6 +3,7 @@ import { detectPage, pageInfo } from '../lib/adapters/page';
 import { detectX, isX } from '../lib/adapters/x';
 import { detectYouTube, isYouTube } from '../lib/adapters/youtube';
 import { installHoverButton } from '../lib/hover';
+import { measurePage } from '../lib/measure/dom';
 import { selectRegion, toast } from '../lib/overlay';
 import { watchSettings } from '../lib/settings';
 
@@ -59,6 +60,8 @@ export default defineContentScript({
           return fullPage.hideFixed();
         case 'fullpage:end':
           return fullPage.end();
+        case 'measure':
+          return measurePage({ scope: message.scope, rect: message.rect });
       }
     }
 

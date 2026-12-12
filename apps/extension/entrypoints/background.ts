@@ -3,6 +3,7 @@ import { flushQueue, upload, type UploadResult } from '../lib/api';
 import { createDesktopSync, describeState } from '../lib/desktop';
 import { DesktopClient, type DesktopState } from '../lib/native/client';
 import { HOST_NAME, type DesktopCapture } from '../lib/native/protocol';
+import type { DomMeasured } from '../lib/measure/types';
 import { getSettings, setSettings } from '../lib/settings';
 import { getSession, setSession } from '../lib/auth';
 import { APP_URL } from '../lib/config';
@@ -206,6 +207,8 @@ async function saveImage(tab: Tab, srcUrl: string, altText?: string | null) {
 async function saveDetected(tab: Tab, mode: 'auto' | 'tweet' | 'video', note?: string) {
   const detection = await send<Detection>(tab, { kind: 'detect', mode });
   const payload: CapturePayload = { ...detection.payload, note: note || undefined };
+  // Whole pages: measured before the full-page shot scrolls and hides headers.
+  const measured = payload.type === 'webpage' ? await measure(tab, 'page') : undefined;
 
   let file: Blob | null = null;
   for (const url of detection.fileCandidates ?? []) {
@@ -226,6 +229,7 @@ async function saveDetected(tab: Tab, mode: 'auto' | 'tweet' | 'video', note?: s
     const card = thumbnail ? await imageSize(thumbnail) : full;
     payload.metadata = { ...payload.metadata, ...card, fullHeight: full?.height };
   }
+  if (measured) payload.metadata = { ...payload.metadata, measured };
 
   const label = payload.type === 'video' ? 'Video saved' : payload.type === 'tweet' ? 'Post saved' : 'Page saved';
   await finish(tab, await deliver(payload, file ?? undefined, thumbnail), label);
@@ -233,14 +237,18 @@ async function saveDetected(tab: Tab, mode: 'auto' | 'tweet' | 'video', note?: s
 
 async function saveScreenshot(tab: Tab, mode: ScreenshotMode, note?: string) {
   let file: Blob;
+  let measured: DomMeasured | undefined;
   if (mode === 'region') {
     const { rect, innerWidth } = await send<{ rect: Rect | null; innerWidth: number }>(tab, { kind: 'selectRegion' });
     if (!rect) return; // cancelled
     file = await crop(await captureVisible(tab.windowId), rect, innerWidth);
+    measured = await measure(tab, 'region', rect);
   } else if (mode === 'fullpage') {
+    measured = await measure(tab, 'page');
     file = await fullPage(tab);
   } else {
     file = await captureVisible(tab.windowId);
+    measured = await measure(tab, 'viewport');
   }
 
   const info = await send<PageInfo>(tab, { kind: 'pageInfo' }).catch(() => null);
@@ -255,6 +263,7 @@ async function saveScreenshot(tab: Tab, mode: ScreenshotMode, note?: string) {
       pageTitle: tab.title,
       favicon: info?.favicon,
       ...(await imageSize(file)),
+      measured,
     },
   };
   await finish(tab, await deliver(payload, file), 'Screenshot saved');
@@ -292,7 +301,20 @@ function toDesktopCapture(payload: CapturePayload, file?: Blob, altText?: string
     capturedAt: new Date().toISOString(),
     note: payload.note,
     captureType: payload.type,
+    measured: payload.metadata?.measured as DomMeasured | undefined,
   };
+}
+
+const MEASURE_TIMEOUT_MS = 3000;
+
+/**
+ * The page's exact colours, fonts and shape (lib/measure). Best effort: a page that can't be
+ * measured (no content script, too slow) is still saved, just without them.
+ */
+async function measure(tab: Tab, scope: 'viewport' | 'region' | 'page', rect?: Rect): Promise<DomMeasured | undefined> {
+  const timeout = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), MEASURE_TIMEOUT_MS));
+  const measured = send<DomMeasured>(tab, { kind: 'measure', scope, rect }).catch(() => undefined);
+  return Promise.race([measured, timeout]);
 }
 
 // ---------- helpers ----------

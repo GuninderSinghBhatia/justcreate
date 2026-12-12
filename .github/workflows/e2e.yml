@@ -47,3 +47,6 @@ jobs:
       - name: Extension → host → app
         working-directory: e2e/browser
         run: xvfb-run -a node capture.mjs
+      - name: DOM measure tools (colours, fonts, shape) on a fixture page
+        working-directory: e2e/browser
+        run: xvfb-run -a node measure.mjs

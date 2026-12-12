@@ -14,7 +14,10 @@
  *
  * 2. A capture is the sync service's capture message (apps/worker/worker/sync.py):
  *      {"type": "capture", "id", "image": {"data": "<base64>"} | {"url": "https://..."},
- *       "page_url", "page_title", "alt_text", "captured_at", "board_id"?, "note"?, "capture_type"?}
+ *       "page_url", "page_title", "alt_text", "captured_at", "board_id"?, "note"?, "capture_type"?,
+ *       "measured"?}
+ *    `measured` (page and screenshot captures only): the page's exact colours, fonts and shape, read
+ *    from its computed styles (DomMeasured in lib/measure/types.ts, at most 8 KB of JSON).
  *    An image over CHUNK_BYTES goes as numbered chunks first, then the capture message points at them:
  *      {"type": "chunk", "id", "index": 0, "count": 3, "data": "<base64 of bytes [0, CHUNK_BYTES)>"}
  *      ... index 1, index 2 ...
@@ -32,6 +35,8 @@
  *    Missing or broken chunks are acked "rejected" if the bytes can't be right (bad sha256), "busy"
  *    if the host lost them (restarted mid-capture). Resending is always safe: the app dedupes by hash.
  */
+
+import type { DomMeasured } from '../measure/types';
 
 export const HOST_NAME = 'com.justcreate.app';
 export const PROTOCOL_VERSION = 1;
@@ -65,6 +70,7 @@ export interface CaptureMessage {
   board_id?: string;
   note?: string;
   capture_type?: string;
+  measured?: DomMeasured;
 }
 
 export interface ChunkMessage {
@@ -96,6 +102,7 @@ export interface DesktopCapture {
   boardId?: string;
   note?: string;
   captureType?: string;
+  measured?: DomMeasured;
 }
 
 /** Numeric compare of dotted versions ("0.10.0" > "0.9.3"); missing parts count as 0. */
@@ -178,6 +185,7 @@ export async function* captureMessages(
     board_id: capture.boardId,
     note: capture.note || undefined,
     capture_type: capture.captureType,
+    measured: capture.measured,
   };
   yield message;
 }

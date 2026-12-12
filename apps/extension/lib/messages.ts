@@ -47,7 +47,9 @@ export type ContentRequest =
   | { kind: 'fullpage:start' }
   | { kind: 'fullpage:scrollTo'; y: number }
   | { kind: 'fullpage:hideFixed' }
-  | { kind: 'fullpage:end' };
+  | { kind: 'fullpage:end' }
+  /** Exact colours, fonts and shape of the page (lib/measure); `rect` for a region. */
+  | { kind: 'measure'; scope: 'viewport' | 'region' | 'page'; rect?: Rect };
 
 export type ScreenshotMode = 'visible' | 'region' | 'fullpage';
 

@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node capture.mjs"
+    "test": "node capture.mjs",
+    "measure": "node measure.mjs"
   },
   "devDependencies": {
     "playwright": "1.66.0"

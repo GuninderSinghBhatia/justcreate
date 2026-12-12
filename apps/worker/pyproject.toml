@@ -24,6 +24,8 @@ dependencies = [
 
 [dependency-groups]
 dev = ["pytest>=8.3"]
+# training/ (dataset rebuild): YAML targets and the Hub. Both already come with the main deps.
+dataset = ["pyyaml>=6", "huggingface-hub>=0.24"]
 
 [tool.uv]
 package = false

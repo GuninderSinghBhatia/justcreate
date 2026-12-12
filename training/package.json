@@ -1,0 +1,12 @@
+{
+  "name": "justcreate-training",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "render": "node render_sites.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.27.7",
+    "playwright": "1.66.0"
+  }
+}

@@ -1,0 +1,49 @@
+name: End-to-end tests
+
+# Called by ci.yml (every push) and release.yml (before installers are built); also runnable by hand.
+# What each suite covers: e2e/README.md.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  model-and-capture-chains:
+    # Real gateway process + mock HF endpoint + the worker's LLM client; real native host + desktop app processes.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - name: Install worker and gateway
+        run: |
+          (cd apps/worker && uv sync --group dev)
+          (cd apps/gateway && uv sync)
+      - name: Contract, fault injection, capture chain
+        working-directory: apps/worker
+        run: uv run --group dev pytest ../../e2e -q
+      - name: Load near the rate limits
+        working-directory: apps/worker
+        run: uv run --group dev pytest ../../e2e -q -m load -s
+
+  browser:
+    # The built extension in Playwright's Chromium → the real native host → the real desktop app.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build extension
+        run: npm run build -w extension
+      - uses: astral-sh/setup-uv@v7
+      - name: Install worker
+        working-directory: apps/worker
+        run: uv sync
+      - name: Install Playwright
+        working-directory: e2e/browser
+        run: npm ci && npx playwright install --with-deps chromium
+      - name: Extension → host → app
+        working-directory: e2e/browser
+        run: xvfb-run -a node capture.mjs

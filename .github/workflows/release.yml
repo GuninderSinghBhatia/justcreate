@@ -3,7 +3,8 @@ name: Release desktop app
 # Push a tag v<APP_VERSION> (apps/worker/worker/version.py) to build, sign and publish the installers.
 # Run it by hand (workflow_dispatch) for a dry run: installers are kept as workflow artifacts only.
 #
-# Repository variables:  CHROME_EXTENSION_ID (required), EDGE_EXTENSION_ID (optional),
+# Checklist: docs/RELEASE.md.
+# Repository variables:  CHROME_EXTENSION_ID (required for a tag; dry runs use a placeholder), EDGE_EXTENSION_ID (optional),
 #                        UPDATE_DOWNLOAD_BASE (optional: public URL the installers are mirrored to;
 #                        default = this repo's release downloads, which only work if the repo is public)
 # Secrets (each part is skipped, with a warning, while its secrets are missing):
@@ -34,15 +35,23 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
             echo "::error::tag ${GITHUB_REF_NAME} doesn't match APP_VERSION $version"; exit 1
           fi
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -z "${{ vars.CHROME_EXTENSION_ID }}" ]; then
+            echo "::error::set the CHROME_EXTENSION_ID repository variable (the Web Store id) before releasing"; exit 1
+          fi
+
+  e2e:
+    # Contract, fault injection, capture chain, load, and the browser run (e2e/README.md) gate the build.
+    uses: ./.github/workflows/e2e.yml
 
   windows:
-    needs: version
+    needs: [version, e2e]
     runs-on: windows-latest
     defaults:
       run:
         working-directory: apps/worker
     env:
-      CHROME_EXTENSION_ID: ${{ vars.CHROME_EXTENSION_ID }}
+      # Dry runs without a Web Store id yet use a placeholder, so install + smoke test still run; a tag needs the real one.
+      CHROME_EXTENSION_ID: ${{ vars.CHROME_EXTENSION_ID || (github.ref_type != 'tag' && 'abcdefghijklmnopabcdefghijklmnop' || '') }}
       EDGE_EXTENSION_ID: ${{ vars.EDGE_EXTENSION_ID }}
       WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
       WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
@@ -54,21 +63,32 @@ jobs:
         run: uv run pytest -q
       - name: Build installer
         run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build.ps1
-      - name: Install, check, uninstall (silent)
+      - name: Install, smoke test, uninstall (silent, on this clean runner)
         shell: pwsh
         run: |
           $setup = Get-ChildItem build/installer/JustCreate-Setup-*.exe | Select-Object -First 1
           Start-Process $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
           $dir = "$env:LOCALAPPDATA\Programs\JustCreate"
           if (-not (Test-Path "$dir\justcreate-host.exe")) { throw 'not installed' }
-          $manifest = (Get-ItemProperty 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.justcreate.app').'(default)'
-          Get-Content $manifest
-          for ($i = 0; $i -lt 30 -and -not (Test-Path "$env:USERPROFILE\JustCreate\app.json"); $i++) { Start-Sleep 1 }
-          $info = Get-Content "$env:USERPROFILE\JustCreate\app.json" | ConvertFrom-Json
-          Invoke-RestMethod "http://127.0.0.1:$($info.port)/health"
+          foreach ($browser in 'Google\Chrome', 'Microsoft\Edge') {
+            $manifest = (Get-ItemProperty "HKCU:\Software\$browser\NativeMessagingHosts\com.justcreate.app").'(default)'
+            if (-not (Test-Path $manifest)) { throw "no host manifest for $browser" }
+            Get-Content $manifest
+          }
+          # The installed app (started by the installer) + the installed host: hello, save, duplicate, foreign caller refused.
+          uv run python ../../e2e/installed_smoke.py --host "$dir\justcreate-host.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'installed smoke test failed' }
           Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait
           Start-Sleep 3
-          if (Test-Path 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.justcreate.app') { throw 'host still registered' }
+          foreach ($key in 'HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.justcreate.app',
+                           'HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.justcreate.app',
+                           'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run') {
+            if ($key.EndsWith('Run')) {
+              if ((Get-ItemProperty $key -ErrorAction SilentlyContinue).JustCreate) { throw 'still starts at login' }
+            } elseif (Test-Path $key) { throw "still registered: $key" }
+          }
+          if (Test-Path "$dir\justcreate-host.exe") { throw 'files left behind' }
+          if (-not (Test-Path "$env:USERPROFILE\JustCreate\library")) { throw 'the library must survive an uninstall' }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -81,7 +101,8 @@ jobs:
       run:
         working-directory: apps/worker
     env:
-      CHROME_EXTENSION_ID: ${{ vars.CHROME_EXTENSION_ID }}
+      # Dry runs without a Web Store id yet use a placeholder, so install + smoke test still run; a tag needs the real one.
+      CHROME_EXTENSION_ID: ${{ vars.CHROME_EXTENSION_ID || (github.ref_type != 'tag' && 'abcdefghijklmnopabcdefghijklmnop' || '') }}
       EDGE_EXTENSION_ID: ${{ vars.EDGE_EXTENSION_ID }}
       MACOS_APP_IDENTITY: ${{ secrets.MACOS_APP_IDENTITY }}
       MACOS_INSTALLER_IDENTITY: ${{ secrets.MACOS_INSTALLER_IDENTITY }}
@@ -111,6 +132,22 @@ jobs:
           rm "$RUNNER_TEMP/certs.p12"
       - name: Build installer
         run: sh packaging/macos/build.sh
+      - name: Install, smoke test, uninstall (on this clean runner)
+        run: |
+          pkg=$(ls build/installer/JustCreate-*.pkg | head -1)
+          sudo installer -pkg "$pkg" -target /   # postinstall registers as the console user and starts the app
+          support="$HOME/Library/Application Support"
+          for f in "Google/Chrome" "Microsoft Edge"; do
+            test -f "$support/$f/NativeMessagingHosts/com.justcreate.app.json" || { echo "::error::no host manifest for $f"; exit 1; }
+          done
+          test -f "$HOME/Library/LaunchAgents/com.justcreate.app.plist" || { echo "::error::no LaunchAgent"; exit 1; }
+          uv run python ../../e2e/installed_smoke.py --host /Applications/JustCreate.app/Contents/MacOS/justcreate-host
+          sh /Applications/JustCreate.app/Contents/Resources/uninstall.sh
+          for f in "Google/Chrome/NativeMessagingHosts/com.justcreate.app.json" "Microsoft Edge/NativeMessagingHosts/com.justcreate.app.json"; do
+            test ! -e "$support/$f" || { echo "::error::still registered: $f"; exit 1; }
+          done
+          test ! -e /Applications/JustCreate.app || { echo "::error::app left behind"; exit 1; }
+          test -d "$HOME/JustCreate/library" || { echo "::error::the library must survive an uninstall"; exit 1; }
       - uses: actions/upload-artifact@v4
         with:
           name: macos

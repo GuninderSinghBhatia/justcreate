@@ -398,7 +398,9 @@ def _claude(settings: Settings, model: str, task: str, system: str, text: str, s
         for j in jpegs
     ]
     content.append({"type": "text", "text": text})
-    client = anthropic.Anthropic(api_key=settings.anthropic_api_key, max_retries=0, timeout=timeout(settings))
+    # The SDK's own Timeout: anthropic 2.x runs on httpx2 and refuses an httpx.Timeout.
+    client = anthropic.Anthropic(api_key=settings.anthropic_api_key, max_retries=0,
+                                 timeout=anthropic.Timeout(settings.llm_read_timeout, connect=settings.llm_connect_timeout))
     response = client.messages.parse(
         model=model,
         max_tokens=16000,

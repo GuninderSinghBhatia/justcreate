@@ -1,0 +1,11 @@
+{
+  "name": "justcreate-e2e-browser",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node capture.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.66.0"
+  }
+}

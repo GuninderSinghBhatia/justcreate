@@ -63,6 +63,9 @@ jobs:
       - name: Build image
         run: docker build -t justcreate-gateway .
 
+  e2e:
+    uses: ./.github/workflows/e2e.yml
+
   worker-image:
     # Proves the worker Dockerfile builds (CPU torch, baked-in CLIP weights) and runs as user 1000.
     runs-on: ubuntu-latest

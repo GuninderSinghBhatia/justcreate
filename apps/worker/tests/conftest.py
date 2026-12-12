@@ -16,3 +16,14 @@ def _fresh_reliability(monkeypatch):
     monkeypatch.setattr(reliability, "_sleep", lambda s: None)
     yield
     reliability.reset()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_keychain_or_metrics(monkeypatch):
+    """Tests never read or write the OS keychain, and start with empty metrics."""
+    from worker import keychain, metrics
+
+    monkeypatch.setattr(keychain, "_backend", keychain.MemoryKeychain())
+    metrics.reset()
+    yield
+    metrics.reset()

@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JustCreate</title>
+  <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>JustCreate</h1>
+    <span id="version" class="muted"></span>
+    <nav>
+      <button data-tab="settings" class="tab active">Settings</button>
+      <button data-tab="metrics" class="tab">Metrics</button>
+      <button data-tab="logs" class="tab">Logs</button>
+    </nav>
+  </header>
+  <p id="flash" role="status" hidden></p>
+
+  <main>
+    <section id="settings" class="panel">
+      <article>
+        <h2>JustCreate model</h2>
+        <p class="muted">Sign in to use the JustCreate model for cluster names and design.md. The token is kept in your system keychain.</p>
+        <div id="gateway-in" hidden>
+          <p>Signed in as <strong id="gateway-email"></strong> at <span id="gateway-url"></span>.</p>
+          <button id="gateway-logout" type="button">Sign out</button>
+        </div>
+        <form id="gateway-form" hidden>
+          <label>Gateway address <input name="url" type="url" placeholder="https://…" required></label>
+          <label>Email <input name="email" type="email" autocomplete="username" required></label>
+          <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+          <button type="submit">Sign in</button>
+        </form>
+      </article>
+
+      <article>
+        <h2>Your own API keys</h2>
+        <p class="muted">Used for image analysis, and as the fallback when the model above is unavailable. Stored in your system keychain, never in a file.</p>
+        <p id="no-keychain" class="warn" hidden>No system keychain is available on this computer, so keys can't be saved.</p>
+        <div id="keys"></div>
+      </article>
+
+      <article>
+        <h2>Model choice</h2>
+        <form id="provider-form">
+          <label>Provider for names and design.md
+            <select name="LLM_PROVIDER">
+              <option value="">Automatic (first key that is set)</option>
+              <option value="hf">JustCreate model / Hugging Face endpoint</option>
+              <option value="anthropic">Claude</option>
+              <option value="groq">Groq</option>
+              <option value="gemini">Gemini</option>
+            </select>
+          </label>
+          <label>Model endpoint (optional) <input name="HF_BASE_URL" type="url" placeholder="https://…/v1"></label>
+          <label>Model name <input name="HF_MODEL" type="text"></label>
+          <button type="submit">Save</button>
+        </form>
+        <p class="muted" id="routing"></p>
+      </article>
+
+      <article>
+        <h2>Privacy</h2>
+        <label class="check"><input id="crash" type="checkbox"> Send crash reports</label>
+        <p class="muted">A report holds the app version, your OS and where in the code it failed. Never your images, prompts, keys or files. Reports are always kept in <code id="crash-folder"></code>; nothing is sent unless this is on. <span id="crash-pending"></span></p>
+      </article>
+    </section>
+
+    <section id="metrics" class="panel" hidden>
+      <article>
+        <h2>Model calls since the app started</h2>
+        <table id="llm-table"><thead><tr>
+          <th>Provider</th><th>Calls</th><th>Error rate</th><th>Retries</th><th>Latency p50 / p95</th>
+          <th>First token p50 / p95</th><th>Tokens/s</th><th>Tokens in / out</th>
+        </tr></thead><tbody></tbody></table>
+        <p class="muted" id="cache-line"></p>
+      </article>
+      <article>
+        <h2>Jobs</h2>
+        <table id="job-table"><thead><tr><th>Kind</th><th>Done</th><th>Failed</th><th>Seconds p50 / p95</th></tr></thead><tbody></tbody></table>
+      </article>
+      <article>
+        <h2>Tokens used, last 30 days</h2>
+        <table id="usage-table"><thead><tr><th>Day</th><th>Provider</th><th>Model</th><th>Task</th><th>Requests</th><th>In</th><th>Out</th></tr></thead><tbody></tbody></table>
+      </article>
+    </section>
+
+    <section id="logs" class="panel" hidden>
+      <form id="log-form" class="row">
+        <select name="level">
+          <option value="debug">All</option>
+          <option value="info" selected>Info and up</option>
+          <option value="warning">Warnings and errors</option>
+          <option value="error">Errors</option>
+        </select>
+        <input name="request_id" placeholder="Job / request id">
+        <input name="q" placeholder="Search">
+        <button type="submit">Show</button>
+        <label class="check"><input name="follow" type="checkbox" checked> Follow</label>
+      </form>
+      <p class="muted" id="log-file"></p>
+      <ol id="log-lines"></ol>
+    </section>
+  </main>
+</body>
+</html>

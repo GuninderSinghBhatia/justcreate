@@ -11,6 +11,9 @@
     uv run python -m worker app        # the desktop app (local only, no Supabase)
     uv run python -m worker native-host   # what the browser starts (stdin/stdout); see native_host.py
     uv run python -m worker register --dev [--dry-run] | unregister --dev   # browsers → this checkout
+    uv run python -m worker settings   # open the desktop app's page (settings, metrics, logs)
+    uv run python -m worker keys list | set <NAME> | delete <NAME>   # API keys in the OS keychain
+    uv run python -m worker logs [--level warning] [--job <id>] [--search text] [-n 100] [--file path]
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ import sys
 import threading
 import time
 
-from . import cache
+from . import cache, logs, metrics
 from .config import load_settings
 from .db import Supabase
 from .jobs import Worker
@@ -30,7 +33,7 @@ from .queue import JobQueue, open_queue
 
 REQUEUE_SECONDS = 3600
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logs.setup(json_console=os.environ.get("LOG_FORMAT", "").lower() == "json")  # redacted; JSON for containers
 log = logging.getLogger("worker")
 
 
@@ -48,6 +51,11 @@ def serve() -> None:
     def health() -> dict:
         return {"ok": True, "provider": settings.provider, "analysis_model": settings.analysis_model_name,
                 "text_provider": settings.provider_for("spec"), "llm_cache": cache.stats}
+
+    @app.get("/metrics")
+    def get_metrics() -> dict:
+        """Latency p50/p95, TTFT, tokens/sec, errors, retries, tokens, cache hit rate (this process)."""
+        return metrics.snapshot()
 
     @app.post("/wake")
     def wake_up() -> dict:
@@ -99,7 +107,8 @@ def serve() -> None:
     log.info("LLM provider: %s (%s); names + design.md: %s", settings.provider or "none — metadata/colour tags",
              settings.analysis_model_name, settings.provider_for("spec") or "none")
     if settings.llm_provider == "hf" and not settings.hf_ready:
-        log.warning("LLM_PROVIDER=hf but HF_BASE_URL / HF_API_KEY / HF_MODEL are not all set: using %s", settings.provider or "no model")
+        log.warning("LLM_PROVIDER=hf but HF_BASE_URL / HF_API_KEY / HF_MODEL are not all set, or HF_BASE_URL is not "
+                    "https: using %s", settings.provider or "no model")
     # Local default: loopback only. Containers set HOST=0.0.0.0 and the platform's PORT.
     host, port = os.environ.get("HOST", "127.0.0.1"), int(os.environ.get("PORT", "8100"))
     uvicorn.run(app, host=host, port=port, log_level="warning")
@@ -217,10 +226,73 @@ def register() -> None:
     raise SystemExit(main(sys.argv[1:]))
 
 
+def open_settings() -> None:
+    """Opens the running desktop app's page (settings, metrics, logs) in the browser."""
+    from pathlib import Path
+
+    from .desktop import already_running
+    from .ui import open_in_browser
+
+    info = already_running(Path(load_settings(require_supabase=False).local_home))
+    if info is None:
+        raise SystemExit("the desktop app isn't running (start it with: python -m worker app)")
+    raise SystemExit(0 if open_in_browser(info) else 1)
+
+
+def keys() -> None:
+    """API keys in the OS keychain (what the installed app reads; development uses .env)."""
+    import getpass
+
+    from . import keychain
+
+    args = sys.argv[2:]
+    try:
+        if args[:1] == ["list"] or not args:
+            for name in keychain.SECRET_NAMES:
+                print(f"{name:<20} {keychain.hint(keychain.get_secret(name)) or '-'}")
+        elif args[:1] == ["set"] and len(args) == 2:
+            keychain.set_secret(args[1], getpass.getpass(f"{args[1]} (input hidden): "))
+            print(f"{args[1]} saved in the keychain")
+        elif args[:1] == ["delete"] and len(args) == 2:
+            keychain.delete_secret(args[1])
+            print(f"{args[1]} removed")
+        else:
+            raise SystemExit("usage: python -m worker keys list | set <NAME> | delete <NAME>")
+    except (ValueError, keychain.KeychainUnavailable) as err:
+        raise SystemExit(str(err)) from err
+
+
+def show_logs() -> None:
+    """The desktop app's JSON log, filtered: --level, --job (request id), --search, -n, --file."""
+    import argparse
+    import json
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(prog="python -m worker logs")
+    parser.add_argument("--level", default="info")
+    parser.add_argument("--job", default=None)
+    parser.add_argument("--search", default=None)
+    parser.add_argument("-n", type=int, default=100)
+    parser.add_argument("--file", default=None)
+    parser.add_argument("--json", action="store_true", help="print the raw JSON lines")
+    args = parser.parse_args(sys.argv[2:])
+    path = Path(args.file) if args.file else Path(load_settings(require_supabase=False).local_home) / "logs" / "app.log"
+    for entry in logs.read(path, level=args.level, request_id=args.job, search=args.search, limit=args.n):
+        if args.json:
+            print(json.dumps(entry, ensure_ascii=False))
+            continue
+        rid = f" [{entry['request_id']}]" if entry.get("request_id") else ""
+        print(f"{entry.get('ts', '')} {str(entry.get('level', '')).upper()} {entry.get('logger', '')}{rid}: {entry.get('msg', '')}")
+        if entry.get("exc"):
+            print(entry["exc"])
+
+
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else "serve"
-    if command in ("app", "native-host", "register", "unregister"):  # no Supabase settings needed
-        {"app": desktop_app, "native-host": native_host, "register": register, "unregister": register}[command]()
+    local = {"app": desktop_app, "native-host": native_host, "register": register, "unregister": register,
+             "settings": open_settings, "keys": keys, "logs": show_logs}
+    if command in local:  # no Supabase settings needed
+        local[command]()
         raise SystemExit(0)
     {"serve": serve, "once": once, "eval": evaluate, "reanalyze": reanalyze, "queue": queue_status,
      "retry": retry, "boards": boards, "export": export}.get(command, serve)()

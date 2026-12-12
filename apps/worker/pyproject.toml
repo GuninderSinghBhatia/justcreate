@@ -17,6 +17,7 @@ dependencies = [
   "pydantic>=2.8",
   "google-genai>=1.30",
   "groq>=0.30",
+  "keyring>=25",
 ]
 
 [dependency-groups]

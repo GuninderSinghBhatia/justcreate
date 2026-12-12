@@ -19,7 +19,7 @@ import httpx
 from PIL import Image
 from pydantic import BaseModel, ValidationError
 
-from . import cache, reliability
+from . import cache, metrics, reliability
 from .config import Settings
 
 log = logging.getLogger(__name__)
@@ -101,9 +101,10 @@ def structured(settings: Settings, task: str, system: str, text: str, schema: ty
             log.info("%s answer for %s from the cache", task, r.model)
             return hit
         try:
-            result = reliability.call(settings, r.provider,
-                                      lambda r=r: _call(settings, r, task, system, text, schema, images, max_tokens, on_text),
-                                      tokens=estimate_tokens(task, system, text, images, max_tokens))
+            with metrics.llm_call(r.provider, r.model, task):  # latency, TTFT, tokens, retries (no content)
+                result = reliability.call(settings, r.provider,
+                                          lambda r=r: _call(settings, r, task, system, text, schema, images, max_tokens, on_text),
+                                          tokens=estimate_tokens(task, system, text, images, max_tokens))
             cache.put(settings, cache_key, r.provider, r.model, result)
             return result
         except Exception as err:  # noqa: BLE001 - outage / bad answer: the next provider may manage
@@ -220,11 +221,21 @@ def _hf_post(settings: Settings, model: str, system: str, text: str, jpegs: list
     response = client.post(f"{settings.hf_base_url}/chat/completions", json=body, headers=headers)
     if response.status_code >= 400:
         raise HFError(response.status_code, response.text, response.headers.get("retry-after"))
-    choice = (response.json().get("choices") or [{}])[0]
+    reply = response.json()
+    choice = (reply.get("choices") or [{}])[0]
     out = (choice.get("message") or {}).get("content")
+    _hf_usage(reply.get("usage"), system, text, out or "")
     if not out:
         raise RuntimeError(f"HF model returned no output ({model}, finish={choice.get('finish_reason')})")
     return out
+
+
+def _hf_usage(usage: dict | None, system: str, text: str, out: str) -> None:
+    """Token counts the endpoint reported (OpenAI `usage`), else estimated from the text."""
+    if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
+        metrics.usage(usage.get("prompt_tokens"), usage.get("completion_tokens"))
+    else:
+        metrics.usage(metrics.estimate(system + text), metrics.estimate(out), estimated=True)
 
 
 def _hf_stream(client: httpx.Client, url: str, body: dict, headers: dict, model: str,
@@ -235,6 +246,7 @@ def _hf_stream(client: httpx.Client, url: str, body: dict, headers: dict, model:
     parts: list[str] = []
     finish = None
     done = False
+    usage = None
     with client.stream("POST", url, json=body, headers={**headers, "Accept": "text/event-stream"}) as response:
         if response.status_code >= 400:
             raise HFError(response.status_code, response.read().decode("utf-8", "replace"), response.headers.get("retry-after"))
@@ -252,18 +264,24 @@ def _hf_stream(client: httpx.Client, url: str, body: dict, headers: dict, model:
                 continue
             if chunk.get("error"):
                 raise HFError(500, json.dumps(chunk["error"])[:300])
+            usage = chunk.get("usage") or usage  # sent with the last chunk when the server includes it
             choice = (chunk.get("choices") or [{}])[0]
             delta = (choice.get("delta") or {}).get("content")
             if delta:
+                if not parts:
+                    metrics.first_token()
                 parts.append(delta)
                 try:
                     on_text("".join(parts))
                 except Exception:  # noqa: BLE001 - showing progress must never break the call
                     log.exception("stream progress callback failed")
             finish = choice.get("finish_reason") or finish
+    out = "".join(parts)
+    messages = body.get("messages") or []
+    _hf_usage(usage, json.dumps(messages[0].get("content", "")) if messages else "",
+              json.dumps(messages[-1].get("content", "")) if len(messages) > 1 else "", out)
     if not done and not finish:
         raise httpx.RemoteProtocolError("HF stream ended before the reply was complete")
-    out = "".join(parts)
     if not out:
         raise RuntimeError(f"HF model returned no output ({model}, finish={finish})")
     return out
@@ -342,6 +360,8 @@ def _groq(settings: Settings, model: str, task: str, system: str, text: str, sch
         **extra,
     )
     out = response.choices[0].message.content
+    usage = getattr(response, "usage", None)
+    metrics.usage(getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0))
     if not out:
         raise RuntimeError(f"Groq returned no structured output ({model}, finish={response.choices[0].finish_reason})")
     return schema.model_validate_json(out)
@@ -388,6 +408,8 @@ def _claude(settings: Settings, model: str, task: str, system: str, text: str, s
         messages=[{"role": "user", "content": content}],
         output_format=schema,
     )
+    usage = getattr(response, "usage", None)
+    metrics.usage(getattr(usage, "input_tokens", 0), getattr(usage, "output_tokens", 0))
     if response.stop_reason == "refusal" or response.parsed_output is None:
         raise RuntimeError(f"Claude returned no structured output (stop_reason={response.stop_reason})")
     return response.parsed_output
@@ -409,6 +431,8 @@ def _gemini(settings: Settings, model: str, system: str, text: str, schema: type
         system_instruction=system, response_mime_type="application/json", response_schema=schema,
     )
     response = _gemini_client.models.generate_content(model=model, contents=[*parts, text], config=config)
+    usage = getattr(response, "usage_metadata", None)
+    metrics.usage(getattr(usage, "prompt_token_count", 0), getattr(usage, "candidates_token_count", 0))
     if isinstance(response.parsed, schema):
         return response.parsed
     if response.text:

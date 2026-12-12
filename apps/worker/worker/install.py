@@ -181,7 +181,7 @@ def plan(platform: str, *, home: Path, ids: list[str], edge_id: str | None, host
         if edge_id:
             registry.append(RegEntry(rf"{EXTERNAL_KEYS['edge']}\{edge_id}", "update_url", EDGE_UPDATE_URL, True))
         if (autostart or removing) and app_path and not dev:
-            registry.append(RegEntry(RUN_KEY, APP_NAME, f'"{app_path}"', remove_key=False))
+            registry.append(RegEntry(RUN_KEY, APP_NAME, f'"{app_path}" --background', remove_key=False))
     elif platform == "macos":
         support = home / "Library" / "Application Support"
         for browser, folder in MAC_SUPPORT.items():
@@ -193,7 +193,7 @@ def plan(platform: str, *, home: Path, ids: list[str], edge_id: str | None, host
             files.append(FileEntry(support / MAC_SUPPORT["edge"] / "External Extensions" / f"{edge_id}.json",
                                    json.dumps({"external_update_url": EDGE_UPDATE_URL}).encode("utf-8")))
         if (autostart or removing) and app_path and not dev:
-            agent = {"Label": HOST_NAME, "ProgramArguments": [str(app_path)], "RunAtLoad": True,
+            agent = {"Label": HOST_NAME, "ProgramArguments": [str(app_path), "--background"], "RunAtLoad": True,
                      "KeepAlive": {"SuccessfulExit": False}, "ProcessType": "Interactive"}
             files.append(FileEntry(home / "Library" / "LaunchAgents" / LAUNCH_AGENT, plistlib.dumps(agent)))
     elif platform == "linux":  # development and CI only; no installer and no external install

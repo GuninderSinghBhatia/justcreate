@@ -61,7 +61,7 @@ Name: "{autoprograms}\JustCreate"; Filename: "{app}\JustCreate.exe"
 
 [Run]
 Filename: "{app}\JustCreate.exe"; Parameters: "register"; Flags: runhidden waituntilterminated; StatusMsg: "Connecting JustCreate to Chrome and Edge..."
-Filename: "{app}\JustCreate.exe"; Flags: nowait runasoriginaluser
+Filename: "{app}\JustCreate.exe"; Parameters: "--background"; Flags: nowait runasoriginaluser
 Filename: "{#StoreUrl}"; Description: "Open the Chrome Web Store to add the JustCreate extension"; Flags: shellexec postinstall skipifsilent nowait runasoriginaluser
 
 [UninstallRun]

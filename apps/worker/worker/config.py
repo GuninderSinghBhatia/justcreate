@@ -2,13 +2,20 @@
 
 The web app's env file already holds the Supabase URL and secret key, so a local setup only
 needs ANTHROPIC_API_KEY added to apps/worker/.env (or the shell).
+
+The desktop app (load_settings(desktop=True)) also reads what its settings screen saved: the
+non-secret choices in <JUSTCREATE_HOME>/settings.json (over the env files, under the shell's
+variables) and the API keys / gateway token from the OS keychain (worker/keychain.py), used only
+where no env value is set.
 """
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 PROVIDERS = ("anthropic", "groq", "gemini", "hf")
 _HERE = Path(__file__).resolve()
@@ -30,11 +37,68 @@ def _read_env_file(path: Path) -> dict[str, str]:
     return values
 
 
-def _env() -> dict[str, str]:
+# What the settings screen may save in settings.json (never a key or token: those go to the keychain).
+SETTINGS_KEYS = ("LLM_PROVIDER", "HF_BASE_URL", "HF_MODEL", "HF_IMAGES", "GATEWAY_URL", "GATEWAY_EMAIL",
+                 "CRASH_REPORTS")
+SETTINGS_FILE = "settings.json"
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
+def home_dir(env: dict[str, str] | None = None) -> Path:
+    env = env if env is not None else _env()
+    return Path(env.get("JUSTCREATE_HOME") or Path.home() / "JustCreate").expanduser()
+
+
+def read_saved(home: Path) -> dict[str, str]:
+    """settings.json: only SETTINGS_KEYS, as strings."""
+    try:
+        raw = json.loads((home / SETTINGS_FILE).read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: str(v) for k, v in raw.items() if k in SETTINGS_KEYS and v not in (None, "")}
+
+
+def save_settings(home: Path, values: dict[str, str | None]) -> dict[str, str]:
+    """Merges `values` into settings.json (None or "" removes one); unknown names are refused."""
+    unknown = set(values) - set(SETTINGS_KEYS)
+    if unknown:
+        raise ValueError(f"not a setting: {', '.join(sorted(unknown))}")
+    saved = read_saved(home)
+    for key, value in values.items():
+        if value in (None, ""):
+            saved.pop(key, None)
+        else:
+            saved[key] = str(value).strip()
+    home.mkdir(parents=True, exist_ok=True)
+    tmp = home / (SETTINGS_FILE + ".tmp")
+    tmp.write_text(json.dumps(saved, indent=1), "utf-8")
+    os.replace(tmp, home / SETTINGS_FILE)
+    return saved
+
+
+def _env(desktop: bool = False) -> dict[str, str]:
     merged = _read_env_file(ROOT / "apps" / "web" / ".env.local")
     merged.update(_read_env_file(ROOT / "apps" / "worker" / ".env"))
-    merged.update({k: v for k, v in os.environ.items() if v})
+    shell = {k: v for k, v in os.environ.items() if v}
+    if desktop:
+        merged.update(read_saved(home_dir({**merged, **shell})))
+    merged.update(shell)
+    if desktop:
+        from . import keychain
+
+        for name, value in keychain.secrets().items():
+            merged.setdefault(name, value)
     return merged
+
+
+def secure_url(url: str | None) -> bool:
+    """HTTPS only, except to this machine (a local mock or gateway in development)."""
+    if not url:
+        return False
+    parts = urlsplit(url)
+    return parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in LOOPBACK)
 
 
 @dataclass(frozen=True)
@@ -89,10 +153,15 @@ class Settings:
     local_home: str = str(Path.home() / "JustCreate")  # JUSTCREATE_HOME: justcreate.db + library/
     local_store: bool = False  # LOCAL_STORE=1: `serve` takes captures on POST /sync and streams GET /events
     sync_max_image_bytes: int = 50_000_000  # SYNC_MAX_IMAGE_MB
+    # Observability (worker/logs.py, worker/crash.py).
+    log_format: str = "text"  # LOG_FORMAT=json: JSON lines on the console too (the desktop app's file is always JSON)
+    crash_reports: bool = False  # the user opted in (settings screen / CRASH_REPORTS=1)
+    crash_report_url: str | None = None  # CRASH_REPORT_URL: where opted-in reports go (https)
 
     @property
     def hf_ready(self) -> bool:
-        return bool(self.hf_base_url and self.hf_api_key and self.hf_model)
+        """All three HF values set, and the endpoint reached over HTTPS (the key goes with every call)."""
+        return bool(self.hf_base_url and self.hf_api_key and self.hf_model and secure_url(self.hf_base_url))
 
     @property
     def provider(self) -> str | None:
@@ -118,9 +187,14 @@ class Settings:
         )
 
 
-def load_settings(require_supabase: bool = True) -> Settings:
-    """require_supabase=False: the desktop app, which keeps everything local and never calls Supabase."""
-    env = _env()
+def load_settings(require_supabase: bool = True, desktop: bool = False) -> Settings:
+    """require_supabase=False: the desktop app, which keeps everything local and never calls Supabase.
+    desktop=True: also settings.json and the keychain (see the module docstring)."""
+    from .logs import add_secret
+
+    env = _env(desktop=True) if desktop else _env()
+    add_secret(*(env.get(k) for k in ("ANTHROPIC_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+                                      "HF_API_KEY", "SUPABASE_SECRET_KEY")))
     url = env.get("SUPABASE_URL") or env.get("NEXT_PUBLIC_SUPABASE_URL") or ""
     key = env.get("SUPABASE_SECRET_KEY") or ""
     if require_supabase and (not url or not key):
@@ -165,4 +239,7 @@ def load_settings(require_supabase: bool = True) -> Settings:
         local_store=env.get("LOCAL_STORE", "").strip().lower() in ("1", "true", "yes"),
         sync_max_image_bytes=int(float(env.get("SYNC_MAX_IMAGE_MB", "50")) * 1_000_000),
         llm_concurrency={p: int(env.get(f"{p.upper()}_CONCURRENCY") or env.get("LLM_CONCURRENCY") or "2") for p in PROVIDERS},
+        log_format=(env.get("LOG_FORMAT") or "text").strip().lower(),
+        crash_reports=env.get("CRASH_REPORTS", "").strip().lower() in ("1", "true", "yes"),
+        crash_report_url=env.get("CRASH_REPORT_URL") or None,
     )

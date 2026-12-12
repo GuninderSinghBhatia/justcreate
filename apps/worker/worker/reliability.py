@@ -35,6 +35,7 @@ from typing import TypeVar
 
 import httpx
 
+from . import metrics
 from .config import Settings
 
 log = logging.getLogger(__name__)
@@ -285,6 +286,7 @@ def call(settings: Settings, provider: str, fn: Callable[[], R], tokens: int = 0
                 raise
             wait = backoff(attempt, asked, settings.llm_retry_max_wait)
             log.warning("%s: %s; retry %d/%d in %.1fs", provider, _short(err), attempt, attempts - 1, wait)
+            metrics.retry()
             _sleep(wait)
             continue
         gate.success()

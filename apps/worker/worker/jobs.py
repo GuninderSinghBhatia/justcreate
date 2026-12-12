@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 import numpy as np
 from PIL import Image
 
-from . import reliability, vision
+from . import logs, metrics, reliability, vision
 from .cluster import filter_known, similarity, style_groups, suggest_from_similarity
 from .config import Settings
 from .db import Supabase, in_list, owned_path
@@ -131,12 +131,14 @@ class Worker:
         beat = threading.Thread(target=heartbeat, daemon=True)
         beat.start()
         try:
-            with reliability.job(job["id"]):  # LLM idempotency keys: stable across this job's attempts
+            # LLM idempotency keys stable across this job's attempts; every log line carries the job id.
+            with reliability.job(job["id"]), logs.request(job["id"]):
                 self._run_once(job)
         finally:
             stop.set()
 
     def _run_once(self, job: dict) -> None:
+        started = time.monotonic()
         try:
             if job["kind"] == "analyze":
                 self.analyze(job["user_id"], job["reference_id"])
@@ -147,6 +149,7 @@ class Worker:
                 run_spec_job(self.settings, self.db, job["user_id"], job["board_id"], job.get("params") or {}, job["id"],
                              progress=self._progress(job))
             self._finish(job, {"status": "done", "error": None})
+            metrics.job_done(job["kind"], True, time.monotonic() - started)
             log.info("job %s %s done", job["kind"], job["id"])
         except Defer as wait:
             # Not a failure: put it back without using up an attempt.
@@ -157,6 +160,7 @@ class Worker:
             })
             log.info("job %s %s deferred: %s", job["kind"], job["id"], wait)
         except Exception as err:  # noqa: BLE001 - one bad job must not stop the worker
+            metrics.job_done(job["kind"], False, time.monotonic() - started)
             final = job["attempts"] >= self.settings.max_attempts
             if final:  # dead letter: not claimed again until someone retries it (`python -m worker retry`)
                 log.exception("job %s %s failed for good after %d attempts", job["kind"], job["id"], job["attempts"])

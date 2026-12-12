@@ -7,7 +7,12 @@ Local only, no Supabase: the local store (Phase 5) on JUSTCREATE_HOME, captures 
 messaging host on POST /sync, new images on GET /events, the SQLite job queue for backpressure, and
 the auto-updater. It listens on 127.0.0.1 on a free port (DESKTOP_PORT to pin one) and writes
 <JUSTCREATE_HOME>/app.json = {port, token, pid, version} for the host; the token is new every run and
-/sync refuses requests without it. A second copy finds the first one answering and exits.
+/sync refuses requests without it. A second copy finds the first one answering, opens its page in
+the browser (settings, metrics, logs: worker/ui.py) and exits; that is what the Start menu entry does.
+
+Settings come from settings.json + the OS keychain (config.load_settings(desktop=True)). Logs are
+JSON lines in <JUSTCREATE_HOME>/logs/app.log (redacted: worker/logs.py); uncaught exceptions go to
+<JUSTCREATE_HOME>/crashes (worker/crash.py), sent only if the user turned crash reports on.
 
 Not here yet: the AI job handlers still read Supabase, so local images aren't analysed yet; the
 board UI is a later phase.
@@ -18,7 +23,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
-import logging.handlers
 import os
 import secrets
 import socket
@@ -37,6 +41,8 @@ log = logging.getLogger("worker.desktop")
 def create_app(settings, token: str, home: Path):
     from fastapi import FastAPI
 
+    from . import crash, metrics, ui
+    from .config import load_settings
     from .queue import open_queue
     from .store import LocalStore
     from .sync import SyncService, mount
@@ -44,12 +50,23 @@ def create_app(settings, token: str, home: Path):
     app = FastAPI(title=f"{APP_NAME} desktop app", docs_url=None, redoc_url=None, openapi_url=None)
     store = LocalStore(str(home))
     queue = open_queue(settings)
+    app.state.settings = settings
 
     @app.get("/health")
     def health() -> dict:
         return {"ok": True, "app": APP_NAME, "version": APP_VERSION, "pid": os.getpid()}
 
+    def reload() -> None:
+        """After the settings page saved something: read settings.json + the keychain again."""
+        fresh = load_settings(require_supabase=False, desktop=True)
+        app.state.settings = dataclasses.replace(fresh, local_home=str(home), local_store=True, job_store="sqlite",
+                                                 job_db_path=settings.job_db_path)
+        crash.configure(fresh.crash_report_url, fresh.crash_reports)
+
+    # Every model call's token counts land in the daily `usage` table.
+    metrics.add_sink(lambda r: store.record_usage(r.provider, r.model, r.task, r.input_tokens, r.output_tokens))
     mount(app, SyncService(store, settings, queue=queue), token=token)
+    ui.mount(app, home=home, token=token, store=store, reload=reload)
     app.state.store = store
     return app
 
@@ -94,20 +111,14 @@ def bind(port: int) -> socket.socket:
 
 
 def _logging(home: Path) -> None:
-    """A windowed app has no console: log to <home>/logs/app.log (never image data or keys)."""
+    """A windowed app has no console: JSON lines in <home>/logs/app.log (redacted: never image data
+    or keys), plus a text console when run from a checkout."""
+    from . import logs
+
     for name in ("stdout", "stderr"):
         if getattr(sys, name) is None:
             setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))  # noqa: SIM115 - for the process' life
-    (home / "logs").mkdir(parents=True, exist_ok=True)
-    handler = logging.handlers.RotatingFileHandler(home / "logs" / "app.log", maxBytes=2_000_000, backupCount=3,
-                                                   encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
-    root = logging.getLogger()
-    root.setLevel(logging.INFO)
-    root.addHandler(handler)
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    if sys.stderr is not None and not getattr(sys, "frozen", False):
-        root.addHandler(logging.StreamHandler(sys.stderr))
+    logs.setup(file=home / "logs" / "app.log", console=not getattr(sys, "frozen", False))
 
 
 def _register() -> None:
@@ -122,19 +133,24 @@ def _register() -> None:
         log.warning("couldn't register with the browsers: %s", err)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    """argv: --background (start at login: never open the browser)."""
     import uvicorn
 
-    from . import updater
+    from . import crash, ui, updater
     from .config import _env, load_settings
 
-    settings = load_settings(require_supabase=False)
+    argv = sys.argv[2:] if argv is None and sys.argv[1:2] == ["app"] else (argv if argv is not None else sys.argv[1:])
+    settings = load_settings(require_supabase=False, desktop=True)
     home = Path(settings.local_home)
     settings = dataclasses.replace(settings, local_store=True, job_store="sqlite")
     _logging(home)
     if running := already_running(home):
         log.info("already running (pid %s, port %s)", running.get("pid"), running.get("port"))
+        if "--background" not in argv:
+            ui.open_in_browser(running)
         return 0
+    crash.install(home, settings.crash_report_url, settings.crash_reports)
     if getattr(sys, "frozen", False):
         _register()
     token = secrets.token_urlsafe(32)

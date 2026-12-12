@@ -28,14 +28,17 @@ ids = {"chrome": [i for i in os.environ.get("CHROME_EXTENSION_ID", "").replace("
 # The desktop app needs none of the AI stack yet (the job handlers still run in the online worker).
 EXCLUDES = ["torch", "torchvision", "open_clip", "sklearn", "scipy", "numpy", "anthropic", "groq", "google",
             "tkinter", "matplotlib", "pytest", "IPython"]
-HIDDEN = collect_submodules("uvicorn")
+# keyring finds its OS backends through entry points, which PyInstaller doesn't follow.
+HIDDEN = collect_submodules("uvicorn") + collect_submodules("keyring.backends") + (
+    collect_submodules("win32ctypes") if sys.platform == "win32" else [])
 MAC = sys.platform == "darwin"
 sign = os.environ.get("MACOS_APP_IDENTITY") if MAC else None
 entitlements = str(ROOT / "packaging" / "macos" / "entitlements.plist") if MAC else None
 icon_win = ROOT / "packaging" / "windows" / "justcreate.ico"
 
 app_a = Analysis([str(ROOT / "packaging" / "app_main.py")], pathex=[str(ROOT)], hiddenimports=HIDDEN,
-                 excludes=EXCLUDES, datas=[(str(WORK / "extension.json"), ".")])
+                 excludes=EXCLUDES, datas=[(str(WORK / "extension.json"), "."),
+                                           (str(ROOT / "worker" / "ui_static"), "worker/ui_static")])
 host_a = Analysis([str(ROOT / "packaging" / "host_main.py")], pathex=[str(ROOT)], excludes=EXCLUDES + ["fastapi", "uvicorn"])
 
 app_exe = EXE(PYZ(app_a.pure), app_a.scripts, [], exclude_binaries=True, name=APP_NAME, console=False,

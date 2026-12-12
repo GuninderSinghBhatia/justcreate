@@ -60,7 +60,7 @@ def test_windows_registry_for_both_browsers_external_install_and_autostart(tmp_p
     assert reg.values[(rf"Software\Microsoft\Edge\NativeMessagingHosts\{HOST_NAME}", "")] == manifest
     assert reg.values[(rf"Software\Google\Chrome\Extensions\{CHROME}", "update_url")] == CHROME_UPDATE_URL
     assert reg.values[(rf"Software\Microsoft\Edge\Extensions\{EDGE}", "update_url")] == EDGE_UPDATE_URL
-    assert reg.values[(install.RUN_KEY, "JustCreate")].endswith('JustCreate.exe"')
+    assert reg.values[(install.RUN_KEY, "JustCreate")].endswith('JustCreate.exe" --background')
     assert p.files[0].path.is_file()
 
     reg.values[(install.RUN_KEY, "SomethingElse")] = "keep me"
@@ -88,7 +88,7 @@ def test_macos_files_for_chrome_and_edge_plus_launch_agent(tmp_path):
     external = json.loads((support / "Google/Chrome" / "External Extensions" / f"{CHROME}.json").read_text())
     assert external == {"external_update_url": CHROME_UPDATE_URL}
     agent = plistlib.loads((tmp_path / "Library" / "LaunchAgents" / install.LAUNCH_AGENT).read_bytes())
-    assert agent["ProgramArguments"] == [str(app / "JustCreate")] and agent["RunAtLoad"]
+    assert agent["ProgramArguments"] == [str(app / "JustCreate"), "--background"] and agent["RunAtLoad"]
     assert p.registry == []
 
     install.remove(p, None)

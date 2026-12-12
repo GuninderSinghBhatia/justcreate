@@ -8,7 +8,8 @@ A capture message:
     {"type": "capture", "id": "<the extension's own id for this item>",
      "image": {"data": "<base64>"} | {"url": "https://..."},    # bytes, or where to fetch them
      "board_id": "...",                                          # optional: else the Inbox
-     "page_url": "...", "page_title": "...", "alt_text": "...", "captured_at": "<ISO 8601>"}
+     "page_url": "...", "page_title": "...", "alt_text": "...", "captured_at": "<ISO 8601>",
+     "measured": {...}}                                          # optional: the page's DOM values (measure.py)
 
 Every message gets one ack, carrying the same id so the extension can drop it from its queue:
     {"type": "ack", "id": ..., "status": "saved" | "duplicate", "image_id": ...}
@@ -46,6 +47,7 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .config import Settings
+from .measure import from_dom
 from .queue import PRIORITY_NORMAL, JobQueue
 from .store import LocalStore, NotFound
 
@@ -105,6 +107,7 @@ class CaptureMessage(BaseModel):
     page_title: str | None = Field(default=None, max_length=1000)
     alt_text: str | None = Field(default=None, max_length=2000)
     captured_at: datetime | None = None
+    measured: Any = None  # the page's DOM measurements (extension ≥ Phase 11); kept only if valid
 
     @field_validator("page_url")
     @classmethod
@@ -282,11 +285,14 @@ class SyncService:
         if existing := self.store.image_by_hash(sha):
             return self._ack(capture.id, "duplicate", image_id=existing["id"])
         width, height = _dimensions(data)
+        # Malformed measurements cost the capture nothing: the image is kept, the values dropped.
+        measured = from_dom(capture.measured) if capture.measured is not None else None
         try:
             image, created = self.store.add_image(
                 data, sha, *kind, board_id=capture.board_id, width=width, height=height,
                 source_url=capture.image.url, page_url=capture.page_url, page_title=capture.page_title,
-                alt_text=capture.alt_text, captured_at=capture.captured_at.isoformat() if capture.captured_at else None)
+                alt_text=capture.alt_text, captured_at=capture.captured_at.isoformat() if capture.captured_at else None,
+                measured=measured.model_dump() if measured else None)
         except NotFound as err:
             raise Rejected(str(err)) from err
         if not created:

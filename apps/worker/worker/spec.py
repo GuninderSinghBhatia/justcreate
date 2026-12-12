@@ -24,7 +24,7 @@ from PIL import Image
 from pydantic import BaseModel, Field, create_model
 from sklearn.cluster import KMeans
 
-from . import cache
+from . import cache, measure
 from .config import Settings
 from .db import Supabase, in_list, owned_path
 from .llm import THINK, UNTRUSTED_RULE, Route, prompt_budget, routes, structured, untrusted
@@ -69,7 +69,11 @@ SYSTEM = (
     "(2) Tag every claim **Observed** only when the value is stated in the measured aggregates or a reference's analysis (its palette, caption, fonts, components); anything you derive or design yourself (px sizes, spacing, durations, z-index, CSS values) is **Inferred**. "
     "(3) Describe the style so it can be rebuilt; never copy logos, text or assets. "
     "(4) Write GitHub-flavoured markdown without top-level headings; tables and bullet lists are welcome; no HTML. "
-    "(5) " + UNTRUSTED_RULE
+    "(5) Values under `measured` (in the aggregates and a reference's 'measured (exact)') were read by code: "
+    "use them for the palette roles (canvas, surface, ink, cta…), fonts, sizes, weights, radii and spacing, "
+    "copied character for character and tagged **Observed**; prefer `from: dom` values. A font given as "
+    "`similar_to` is a look-alike: write \"similar to …\", never name it as the font. "
+    "(6) " + UNTRUSTED_RULE
 )
 
 
@@ -336,8 +340,57 @@ def aggregate(board: Board) -> dict:
                 where.setdefault(value, []).append(board.short[ref_id])
         return [{"value": v, "count": c, "refs": where[v][:6]} for v, c in counts.most_common(limit)]
 
-    return {"palette": palette, "fonts": counted("fonts"), "components": counted("components"),
-            "effects": counted("effects"), "tags": counted("tags", 15), "mood": counted("mood", 8)}
+    agg = {"palette": palette, "fonts": counted("fonts"), "components": counted("components"),
+           "effects": counted("effects"), "tags": counted("tags", 15), "mood": counted("mood", 8)}
+    if measured := measured_aggregate(board):
+        agg["measured"] = measured
+    return agg
+
+
+def measured_of(analysis: dict | None) -> measure.Measured | None:
+    """The values measure() stored with a reference's analysis (observed.measured), if any."""
+    return measure.parse(((analysis or {}).get("observed") or {}).get("measured"))
+
+
+def measured_aggregate(board: Board, top: int = 3) -> dict:
+    """Code-measured values across the references, by role: the most used colour per role, the
+    font per role, radii and spacing base, each with the references it comes from. DOM values
+    (read from the live page) rank before pixel ones. Empty when nothing was measured."""
+    votes: dict[tuple, dict] = {}
+
+    def vote(group: str, role: str, value: tuple, item: dict, ref_id: str, dom: bool) -> None:
+        v = votes.setdefault((group, role, value), {**item, "count": 0, "refs": [], "_dom": 0})
+        v["count"] += 1
+        v["_dom"] += dom
+        if len(v["refs"]) < 6:
+            v["refs"].append(board.short[ref_id])
+
+    for ref_id, a in board.analyses.items():
+        m = measured_of(a)
+        if m is None:
+            continue
+        dom = m.source == "dom"
+        for role, hex_ in m.colors.items():
+            vote("colors", role, (hex_,), {"hex": hex_}, ref_id, dom)
+        for role, f in m.fonts.items():
+            item = {"family": f.family} if f.family else {"similar_to": f.similar_to[:3], "category": f.category}
+            item.update({k: v for k, v in (("size", f.size), ("weight", f.weight), ("line_height", f.line_height),
+                                           ("letter_spacing", f.letter_spacing or None)) if v is not None})
+            item["units"] = m.units
+            vote("fonts", role, tuple(sorted((k, str(v)) for k, v in item.items())), item, ref_id, dom)
+        for kind, px in m.radii.items():
+            vote("radii", kind, (px,), {"px": px}, ref_id, dom)
+        if m.spacing_base:
+            vote("spacing", "base", (m.spacing_base,), {"px": m.spacing_base}, ref_id, dom)
+        if m.spacing:
+            vote("spacing", "scale", tuple(m.spacing.values()), {"px": list(m.spacing.values())}, ref_id, dom)
+
+    out: dict[str, dict[str, list]] = {}
+    for (group, role, _), v in sorted(votes.items(), key=lambda kv: (-kv[1]["_dom"], -kv[1]["count"])):
+        entries = out.setdefault(group, {}).setdefault(role, [])
+        if len(entries) < top:
+            entries.append({k: val for k, val in v.items() if k != "_dom"} | {"from": "dom" if v["_dom"] else "pixels"})
+    return out
 
 
 def reference_lines(board: Board, ids: list[str] | None = None, budget: int | None = None) -> str:
@@ -362,7 +415,8 @@ def _reference_line(board: Board, ref_id: str) -> str:
     # Titles, notes and labels come from web pages and the user: quoted on one line (see `untrusted`).
     parts = [f"[ref:{board.short[ref_id]}] {r['type']}: \"{untrusted(r.get('title') or 'untitled', 160)}\""]
     styles = [s.get("name") for s in inf.get("styles") or [] if isinstance(s, dict)]
-    for label, value in [("design style", styles), ("caption", a.get("caption")), ("tags", a.get("tags")), ("palette", a.get("palette")),
+    for label, value in [("design style", styles), ("caption", a.get("caption")), ("tags", a.get("tags")),
+                         ("measured (exact)", measure.summary(measured_of(a))), ("palette", a.get("palette")),
                          ("typography (observed)", obs.get("typography")), ("layout (observed)", obs.get("layout")),
                          ("components", a.get("components")), ("effects", a.get("effects")),
                          ("fonts (inferred)", inf.get("font_guesses")), ("motion (inferred)", inf.get("motion_hints")),
@@ -546,12 +600,31 @@ def draft_sections(board: Board) -> dict[str, str]:
         f"| {roles[i]} | `{p['hex']}` | {p['share']:.0%} | {cite(p['refs'])} |" for i, p in enumerate(agg["palette"]))
     tokens = "\n".join(f"  --color-{roles[i].lower()}: {p['hex']};" for i, p in enumerate(agg["palette"]))
     fonts = [f["value"] for f in agg["fonts"][:2]] or ["Inter"]
+    typography = "**Inferred** font matches from the analyses:\n" + rows(agg["fonts"])
+    measured = agg.get("measured") or {}
+    if by_role := measured.get("colors"):  # measured roles beat palette order
+        palette = "| Role | Hex | Measured from | References |\n|---|---|---|---|\n" + "\n".join(
+            f"| {role.replace('_', ' ')} | `{e[0]['hex']}` | {e[0]['from']} | {cite(e[0]['refs'])} |" for role, e in by_role.items())
+        tokens = "\n".join(f"  --color-{role.replace('_', '-')}: {e[0]['hex']};" for role, e in by_role.items())
+    if by_role := measured.get("fonts"):
+        lines = []
+        for role, entries in by_role.items():
+            f = entries[0]
+            looks = ", ".join(f.get("similar_to") or [])
+            name = f"`{f['family']}`" if f.get("family") else f"similar to {looks}" if looks else f.get("category") or "unknown"
+            size = f" {f['size']:g} {f['units']}" if f.get("size") else ""
+            weight = f" / {f['weight']}" if f.get("weight") else ""
+            lines.append(f"- {role}: {name}{size}{weight} (**Observed**, from {f['from']}) {cite(f['refs'])}")
+        typography = "Measured by code:\n" + "\n".join(lines) + "\n\n" + typography
+        named = [e[0]["family"] for r in ("display", "heading", "body") for e in [by_role.get(r)] if e and e[0].get("family")]
+        if named:
+            fonts = [named[0], named[-1]]
     note = "_Draft built from stored analyses without an AI model; regenerate when a model is available._\n\n"
     layout = "\n".join(f"- {a['layout_notes']} [ref:{board.short[r]}]" for r, a in board.analyses.items() if a.get("layout_notes"))
     return {
         "direction": note + "**Inferred** from analysis tags and mood:\n" + rows(agg["tags"][:8] + agg["mood"][:4]),
         "palette": "**Observed** — measured from pixels across the references.\n\n" + palette,
-        "typography": "**Inferred** font matches from the analyses:\n" + rows(agg["fonts"]),
+        "typography": typography,
         "layout": "**Observed** layout notes:\n" + (layout[:3000] or "- Not enough data yet."),
         "components": "**Observed** components:\n" + rows(agg["components"]),
         "effects": "**Observed** effects:\n" + rows(agg["effects"]),

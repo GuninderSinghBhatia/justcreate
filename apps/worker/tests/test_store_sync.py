@@ -63,7 +63,7 @@ def test_migrations_upgrade_an_older_file_in_place(tmp_path, monkeypatch):
     monkeypatch.setattr(store_mod, "MIGRATIONS", [*store_mod.MIGRATIONS, "alter table boards add column color text"])
     monkeypatch.setattr(store_mod, "SCHEMA_VERSION", len(store_mod.MIGRATIONS))
     s = LocalStore(tmp_path / "h")
-    assert s.version == 2
+    assert s.version == len(store_mod.MIGRATIONS)
     assert s.board(board["id"])["name"] == "Kept" and "color" in s.board(board["id"])
     s.close()
 
@@ -75,7 +75,7 @@ def test_a_failing_migration_changes_nothing(tmp_path, monkeypatch):
     with pytest.raises(sqlite3.OperationalError):
         LocalStore(tmp_path / "h")
     db = sqlite3.connect(tmp_path / "h" / "justcreate.db")
-    assert db.execute("pragma user_version").fetchone()[0] == 1
+    assert db.execute("pragma user_version").fetchone()[0] == len(store_mod.MIGRATIONS) - 1
     assert not db.execute("select 1 from sqlite_master where name='extra'").fetchone()
     db.close()
 

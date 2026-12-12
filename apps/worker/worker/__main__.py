@@ -15,6 +15,8 @@
     uv run python -m worker keys list | set <NAME> | delete <NAME>   # API keys in the OS keychain
     uv run python -m worker logs [--level warning] [--job <id>] [--search text] [-n 100] [--file path]
     uv run python -m worker measure-image <file>   # colours + fonts measured from pixels, as JSON
+    uv run python -m worker measure <file> [--dom measured.json] [--no-fonts] [--prompt]
+                                       # measure(): the Measured JSON the model is given (or its prompt text)
 """
 
 from __future__ import annotations
@@ -307,10 +309,40 @@ def measure_image() -> None:
     print(json.dumps(out, indent=2, ensure_ascii=False))
 
 
+def measure_reference() -> None:
+    """measure() on one image, with the page's DOM values if given (DomMeasured JSON, e.g. a
+    reference's metadata.measured): what the analysis model is given before it writes."""
+    import argparse
+    import json
+    from PIL import Image
+
+    from . import measure
+
+    p = argparse.ArgumentParser(prog="python -m worker measure")
+    p.add_argument("file", nargs="?", help="the image (optional with --dom)")
+    p.add_argument("--dom", help="a JSON file with the extension's DomMeasured")
+    p.add_argument("--no-fonts", action="store_true", help="skip OCR (fonts from pixels)")
+    p.add_argument("--prompt", action="store_true", help="print the prompt text instead of the JSON")
+    args = p.parse_args(sys.argv[2:])
+    if not args.file and not args.dom:
+        p.error("give an image, --dom, or both")
+    image = Image.open(args.file) if args.file else None
+    dom = json.loads(open(args.dom, encoding="utf-8").read()) if args.dom else None
+    started = time.monotonic()
+    m = measure.measure(image, dom, fonts=not args.no_fonts)
+    if m is None:
+        raise SystemExit("nothing could be measured")
+    if args.prompt:
+        print(measure.prompt_block(m))
+    else:
+        print(json.dumps({**m.model_dump(), "seconds": round(time.monotonic() - started, 2)}, indent=2, ensure_ascii=False))
+
+
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else "serve"
     local = {"app": desktop_app, "native-host": native_host, "register": register, "unregister": register,
-             "settings": open_settings, "keys": keys, "logs": show_logs, "measure-image": measure_image}
+             "settings": open_settings, "keys": keys, "logs": show_logs, "measure-image": measure_image,
+             "measure": measure_reference}
     if command in local:  # no Supabase settings needed
         local[command]()
         raise SystemExit(0)

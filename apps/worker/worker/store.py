@@ -90,6 +90,11 @@ MIGRATIONS: list[str] = [
       primary key (day, provider, model, task)
     );
     """,
+    # 2: what measure() knows about an image (worker/measure.py), as JSON: the page's DOM values
+    #    sent with the capture, later the pixel measurements
+    """
+    alter table images add column measured text
+    """,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -238,7 +243,8 @@ class LocalStore:
         now = self.clock()
         row = {"id": str(uuid.uuid4()), "sha256": sha256, "path": rel, "mime": mime, "bytes": len(data),
                "width": width, "height": height, "board_id": board_id, "created_at": now,
-               **{k: meta.get(k) for k in ("source_url", "page_url", "page_title", "alt_text", "captured_at")}}
+               **{k: meta.get(k) for k in ("source_url", "page_url", "page_title", "alt_text", "captured_at")},
+               "measured": json.dumps(meta["measured"], separators=(",", ":"), ensure_ascii=False) if meta.get("measured") else None}
         with self._lock:
             try:
                 row["sort_order"] = self._db.execute(
@@ -359,6 +365,7 @@ class LocalStore:
             "board": {k: board[k] for k in ("id", "name", "created_at", "updated_at")},
             "images": [{**{k: i[k] for k in ("id", "sha256", "mime", "bytes", "width", "height", "sort_order", "source_url",
                                               "page_url", "page_title", "alt_text", "captured_at", "created_at")},
+                        "measured": json.loads(i["measured"]) if i.get("measured") else None,
                         "file": names[i["id"]]} for i in images],
             "clusters": [{k: c[k] for k in ("id", "name", "source", "status", "image_ids")} for c in self.clusters(board_id)],
         }

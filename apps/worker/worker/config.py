@@ -153,6 +153,8 @@ class Settings:
     local_home: str = str(Path.home() / "JustCreate")  # JUSTCREATE_HOME: justcreate.db + library/
     local_store: bool = False  # LOCAL_STORE=1: `serve` takes captures on POST /sync and streams GET /events
     sync_max_image_bytes: int = 50_000_000  # SYNC_MAX_IMAGE_MB
+    # Measure tools (worker/measure.py). MEASURE_FONTS=0: images with no DOM data skip OCR (seconds per image).
+    measure_fonts: bool = True
     # Observability (worker/logs.py, worker/crash.py).
     log_format: str = "text"  # LOG_FORMAT=json: JSON lines on the console too (the desktop app's file is always JSON)
     crash_reports: bool = False  # the user opted in (settings screen / CRASH_REPORTS=1)
@@ -238,6 +240,7 @@ def load_settings(require_supabase: bool = True, desktop: bool = False) -> Setti
         local_home=str(Path(env.get("JUSTCREATE_HOME") or Path.home() / "JustCreate").expanduser()),
         local_store=env.get("LOCAL_STORE", "").strip().lower() in ("1", "true", "yes"),
         sync_max_image_bytes=int(float(env.get("SYNC_MAX_IMAGE_MB", "50")) * 1_000_000),
+        measure_fonts=env.get("MEASURE_FONTS", "1").strip().lower() not in ("0", "false", "no"),
         llm_concurrency={p: int(env.get(f"{p.upper()}_CONCURRENCY") or env.get("LLM_CONCURRENCY") or "2") for p in PROVIDERS},
         log_format=(env.get("LOG_FORMAT") or "text").strip().lower(),
         crash_reports=env.get("CRASH_REPORTS", "").strip().lower() in ("1", "true", "yes"),

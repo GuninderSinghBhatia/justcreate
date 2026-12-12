@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 import numpy as np
 from PIL import Image
 
-from . import logs, metrics, reliability, vision
+from . import logs, measure, metrics, reliability, vision
 from .cluster import filter_known, similarity, style_groups, suggest_from_similarity
 from .config import Settings
 from .db import Supabase, in_list, owned_path
@@ -205,9 +205,18 @@ class Worker:
         cached = self._cached_analysis(user_id, image_hash, reference_id) if image_hash else None
         if cached:
             analysis_row = {**cached, "reference_id": reference_id}
+            # The same picture saved from a page this time: the page's exact values beat the old guesses.
+            if (dom := measure.from_dom(meta.get("measured"))) is not None:
+                analysis_row["observed"] = {**(cached.get("observed") or {}), "measured": dom.model_dump()}
         else:
+            # Measured by code before the model call: the model is given these values to copy.
+            measured = measure.measure(self._measure_image(ref, user_id, image, meta), meta.get("measured"),
+                                       fonts=self.settings.measure_fonts)
             palette = extract_palette(image) if image is not None else []
+            if not palette and measured is not None:
+                palette = [s.hex for s in measured.palette[:8]]
             context["palette"] = palette
+            context["measured"] = measured
             result, model_version = None, self.settings.analysis_model_name
             if self.settings.provider:
                 try:
@@ -226,11 +235,13 @@ class Worker:
                 "mood": _clean(result.mood),
                 "palette": palette,
                 "colors": result.observed.colors,
-                "fonts": result.inferred.font_guesses,
+                # Fonts the page really rendered come first: those are names, not guesses.
+                "fonts": list(dict.fromkeys(measure.font_families(measured) + result.inferred.font_guesses)),
                 "layout_notes": result.observed.layout,
                 "components": _clean(result.observed.components),
                 "effects": _clean(result.observed.effects),
-                "observed": result.observed.model_dump(),
+                "observed": {**result.observed.model_dump(),
+                             **({"measured": measured.model_dump()} if measured is not None else {})},
                 "inferred": result.inferred.model_dump(),
                 "raw": result.model_dump(),
                 "image_hash": image_hash,
@@ -253,6 +264,20 @@ class Worker:
         if image is not None and raw is not None and ref.get("thumbnail_path") == ref.get("file_path"):
             self._make_thumbnail(ref, image, len(raw))
         self._maybe_queue_cluster(user_id, reference_id, recluster=upgraded)
+
+    def _measure_image(self, ref: dict, user_id: str, image: Image.Image | None, meta: dict) -> Image.Image | None:
+        """The picture to measure: the original file, not the card thumbnail (a lossy 640 px WebP
+        blurs exact colours and small text). Not needed when the page's DOM values came with it."""
+        if measure.from_dom(meta.get("measured")) is not None:
+            return image
+        original = owned_path(ref.get("file_path"), user_id)
+        if not original or original == owned_path(ref.get("thumbnail_path"), user_id):
+            return image
+        try:
+            return _open(self.db.download(original)) or image
+        except Exception as err:  # noqa: BLE001 - the thumbnail still gives usable colours
+            log.warning("original of %s not read for measuring: %s", ref["id"], str(err)[:200])
+            return image
 
     def _cached_analysis(self, user_id: str, image_hash: str, reference_id: str) -> dict | None:
         """Same image saved twice → reuse its analysis instead of paying for another LLM call."""

@@ -12,6 +12,7 @@ from typing import Any, Literal
 from PIL import Image
 from pydantic import BaseModel, Field
 
+from . import measure
 from .config import Settings
 from .llm import UNTRUSTED_RULE, structured, untrusted
 from .styles import STYLE_NAMES
@@ -73,14 +74,16 @@ def analyze_heuristic(palette: list[str], context: dict[str, Any]) -> ReferenceA
     words = [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z-]{2,}", title) if w.lower() not in _STOP][:6]
     tone = _tone(palette)
     tags = list(dict.fromkeys([context.get("type", "image"), *tone, *([host] if host else []), *words]))[:10]
+    measured = measure.parse(context.get("measured"))
+    colors = list(dict.fromkeys([*(measured.colors.values() if measured else []), *palette]))
     return ReferenceAnalysis(
         caption=title or f"Saved {context.get('type', 'reference')}",
         summary="Automatic tags from metadata and colours (no AI key configured).",
         style_tags=tags,
         mood=tone[:2],
         design_styles=[],
-        observed=Observed(colors=palette, typography=[], layout="", components=[], effects=[]),
-        inferred=Inferred(font_guesses=[], motion_hints=[], purpose=""),
+        observed=Observed(colors=colors, typography=[], layout="", components=[], effects=[]),
+        inferred=Inferred(font_guesses=measure.font_families(measured), motion_hints=[], purpose=""),
     )
 
 
@@ -105,6 +108,10 @@ def _context_text(context: dict[str, Any]) -> str:
             lines.append(f"{key.capitalize()}: {untrusted(context[key])}")
     if context.get("palette"):
         lines.append(f"Measured palette (exact, from pixels): {', '.join(context['palette'])}")
+    if block := measure.prompt_block(context.get("measured")):
+        lines.append(block)
+        lines.append("Use the measured values in `observed.colors` (role colours first) and `inferred.font_guesses` "
+                     "(the measured family when there is one).")
     lines.append("Analyse this reference.")
     return "\n".join(lines)
 

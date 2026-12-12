@@ -27,6 +27,7 @@ ids = {"chrome": [i for i in os.environ.get("CHROME_EXTENSION_ID", "").replace("
 
 # The desktop app needs none of the AI stack yet (the job handlers still run in the online worker).
 EXCLUDES = ["torch", "torchvision", "open_clip", "sklearn", "scipy", "numpy", "anthropic", "groq", "google",
+            "rapidocr", "onnxruntime", "cv2",
             "tkinter", "matplotlib", "pytest", "IPython"]
 # keyring finds its OS backends through entry points, which PyInstaller doesn't follow.
 HIDDEN = collect_submodules("uvicorn") + collect_submodules("keyring.backends") + (

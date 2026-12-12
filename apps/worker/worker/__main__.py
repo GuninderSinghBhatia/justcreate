@@ -14,6 +14,7 @@
     uv run python -m worker settings   # open the desktop app's page (settings, metrics, logs)
     uv run python -m worker keys list | set <NAME> | delete <NAME>   # API keys in the OS keychain
     uv run python -m worker logs [--level warning] [--job <id>] [--search text] [-n 100] [--file path]
+    uv run python -m worker measure-image <file>   # colours + fonts measured from pixels, as JSON
 """
 
 from __future__ import annotations
@@ -287,10 +288,29 @@ def show_logs() -> None:
             print(entry["exc"])
 
 
+def measure_image() -> None:
+    """Measure tools, input B, on one image file: OCR once, text boxes feed the ink colour."""
+    import json
+    from PIL import Image
+
+    from .fonts import measure_fonts_image, read_text
+    from .palette import measure_colors_image
+
+    if len(sys.argv) < 3:
+        raise SystemExit("usage: python -m worker measure-image <file>")
+    image = Image.open(sys.argv[2])
+    started = time.monotonic()
+    lines = read_text(image)
+    out = {"colors": measure_colors_image(image, [l.box for l in lines]).model_dump(),
+           "fonts": measure_fonts_image(image, lines).model_dump(),
+           "seconds": round(time.monotonic() - started, 2)}
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+
+
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else "serve"
     local = {"app": desktop_app, "native-host": native_host, "register": register, "unregister": register,
-             "settings": open_settings, "keys": keys, "logs": show_logs}
+             "settings": open_settings, "keys": keys, "logs": show_logs, "measure-image": measure_image}
     if command in local:  # no Supabase settings needed
         local[command]()
         raise SystemExit(0)

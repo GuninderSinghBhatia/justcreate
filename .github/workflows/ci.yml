@@ -49,6 +49,20 @@ jobs:
       - name: Unit tests
         run: uv run pytest -q
 
+  gateway:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/gateway
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync
+      - name: Unit tests
+        run: uv run pytest -q
+      - name: Build image
+        run: docker build -t justcreate-gateway .
+
   worker-image:
     # Proves the worker Dockerfile builds (CPU torch, baked-in CLIP weights) and runs as user 1000.
     runs-on: ubuntu-latest

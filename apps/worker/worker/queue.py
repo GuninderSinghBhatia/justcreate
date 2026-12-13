@@ -39,7 +39,6 @@ from .config import Settings
 PRIORITY_BACKGROUND = 0
 PRIORITY_NORMAL = 5
 PRIORITY_USER = 10
-KINDS = ("analyze", "cluster", "spec")
 STALE_AFTER = timedelta(minutes=10)  # a running job quiet this long lost its runner (heartbeat: 2 min)
 CRASHED = "The job stopped the worker too many times"
 OPEN = ("pending", "running")
@@ -172,12 +171,12 @@ class SupabaseQueue:
 
 # ---------- SQLite ----------
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3  # v3: the design kind (one image's DESIGN.md)
 SCHEMA = """
 create table if not exists jobs (
   id           text primary key,
   user_id      text not null,
-  kind         text not null check (kind in ('analyze', 'embed', 'cluster', 'spec')),
+  kind         text not null check (kind in ('analyze', 'embed', 'cluster', 'spec', 'design')),
   reference_id text,
   board_id     text,
   params       text not null default '{}',
@@ -225,8 +224,19 @@ class SqliteQueue:
             version = self._db.execute("pragma user_version").fetchone()[0]
             if version < 1:
                 self._db.executescript(SCHEMA)
-            elif version < 2:  # v2: `partial` (a design.md being written)
-                self._db.execute("alter table jobs add column partial text")
+            else:
+                if version < 2:  # v2: `partial` (a design.md being written)
+                    self._db.execute("alter table jobs add column partial text")
+                if version < 3:  # v3: the `design` kind; SQLite can't change a check, so the table is rebuilt
+                    self._db.executescript(
+                        "begin immediate;"
+                        "alter table jobs rename to jobs_v2;"
+                        "drop index if exists jobs_claim_idx; drop index if exists jobs_open_reference_uniq;"
+                        "drop index if exists jobs_open_board_uniq;"
+                        + SCHEMA +
+                        "insert into jobs select id, user_id, kind, reference_id, board_id, params, priority, status,"
+                        " attempts, error, partial, run_after, created_at, updated_at from jobs_v2;"
+                        "drop table jobs_v2; commit;")
             self._db.execute(f"pragma user_version={SCHEMA_VERSION}")
 
     def _row(self, row: sqlite3.Row | None) -> dict | None:
@@ -333,6 +343,14 @@ class SqliteQueue:
     def failed(self, limit: int = 50) -> list[dict]:
         with self._lock:
             rows = self._db.execute("select * from jobs where status='failed' order by updated_at desc limit ?", (limit,)).fetchall()
+        return [self._row(r) for r in rows]
+
+    def recent(self, limit: int = 30) -> list[dict]:
+        """Open and failed jobs, then the latest finished ones: for the job panel."""
+        with self._lock:
+            rows = self._db.execute(
+                "select * from jobs order by case status when 'running' then 0 when 'pending' then 1 "
+                "when 'failed' then 2 else 3 end, updated_at desc limit ?", (limit,)).fetchall()
         return [self._row(r) for r in rows]
 
     def retry(self, job_id: str) -> str:

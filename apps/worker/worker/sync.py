@@ -227,8 +227,13 @@ class Events:
 
 class SyncService:
     def __init__(self, store: LocalStore, settings: Settings, *, queue: JobQueue | None = None,
-                 events: Events | None = None, fetch: Callable[[str, int], bytes] = fetch_public):
+                 events: Events | None = None, fetch: Callable[[str, int], bytes] = fetch_public,
+                 analyze: bool = False, on_queued: Callable[[], None] | None = None):
+        """analyze: queue an `analyze` job for every new image (the desktop app, whose own worker
+        runs the pipeline on the local store); on_queued wakes that worker."""
         self.store = store
+        self.analyze = analyze
+        self.on_queued = on_queued
         self.max_image = settings.sync_max_image_bytes
         # base64 grows bytes by 4/3; the rest of a message is small text.
         self.max_message = self.max_image * 4 // 3 + 64_000
@@ -298,6 +303,16 @@ class SyncService:
         if not created:
             return self._ack(capture.id, "duplicate", image_id=image["id"])
         self.events.publish({"type": "image.saved", "board_id": image["board_id"], "image": image})
+        if self.analyze and self.queue is not None:
+            from .localdb import LOCAL_USER
+            from .queue import QueueFull
+
+            try:
+                self.queue.enqueue(LOCAL_USER, "analyze", reference_id=image["id"], priority=PRIORITY_NORMAL)
+                if self.on_queued:
+                    self.on_queued()
+            except QueueFull:  # the image is saved; the app's start-up sweep queues it later
+                log.warning("queue full: analysis of %s not queued yet", image["id"])
         return self._ack(capture.id, "saved", image_id=image["id"])
 
     def _bytes(self, payload: ImagePayload) -> bytes:

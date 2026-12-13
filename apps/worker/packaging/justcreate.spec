@@ -25,10 +25,16 @@ ids = {"chrome": [i for i in os.environ.get("CHROME_EXTENSION_ID", "").replace("
        "edge": os.environ.get("EDGE_EXTENSION_ID") or None}
 (WORK / "extension.json").write_text(json.dumps(ids), "utf-8")
 
-# The desktop app needs none of the AI stack yet (the job handlers still run in the online worker).
-EXCLUDES = ["torch", "torchvision", "open_clip", "sklearn", "scipy", "numpy", "anthropic", "groq", "google",
-            "rapidocr", "onnxruntime", "cv2",
+# The desktop app runs the AI pipeline (numpy, scikit-learn, the provider SDKs), but not the heavy
+# local models: CLIP (torch, ~1 GB; clustering falls back to tags and captions, worker/embed.py NoClip)
+# and OCR (fonts from pixels; colours are still measured, and DOM captures carry exact fonts).
+# UMAP (numba + llvmlite, ~60 MB) is left out too: clustering then groups on the distance itself
+# (cluster._stable_groups' fallback). timm comes with open_clip and is only for STRUCTURE_MODEL.
+EXCLUDES = ["torch", "torchvision", "open_clip", "timm", "rapidocr", "onnxruntime", "cv2",
+            "umap", "numba", "llvmlite", "pynndescent",
             "tkinter", "matplotlib", "pytest", "IPython"]
+# The host needs none of it.
+HOST_EXCLUDES = EXCLUDES + ["numpy", "sklearn", "scipy", "anthropic", "groq", "google"]
 # keyring finds its OS backends through entry points, which PyInstaller doesn't follow.
 HIDDEN = collect_submodules("uvicorn") + collect_submodules("keyring.backends") + (
     collect_submodules("win32ctypes") if sys.platform == "win32" else [])
@@ -40,7 +46,7 @@ icon_win = ROOT / "packaging" / "windows" / "justcreate.ico"
 app_a = Analysis([str(ROOT / "packaging" / "app_main.py")], pathex=[str(ROOT)], hiddenimports=HIDDEN,
                  excludes=EXCLUDES, datas=[(str(WORK / "extension.json"), "."),
                                            (str(ROOT / "worker" / "ui_static"), "worker/ui_static")])
-host_a = Analysis([str(ROOT / "packaging" / "host_main.py")], pathex=[str(ROOT)], excludes=EXCLUDES + ["fastapi", "uvicorn"])
+host_a = Analysis([str(ROOT / "packaging" / "host_main.py")], pathex=[str(ROOT)], excludes=HOST_EXCLUDES + ["fastapi", "uvicorn"])
 
 app_exe = EXE(PYZ(app_a.pure), app_a.scripts, [], exclude_binaries=True, name=APP_NAME, console=False,
               icon=str(icon_win) if icon_win.exists() else None, codesign_identity=sign,

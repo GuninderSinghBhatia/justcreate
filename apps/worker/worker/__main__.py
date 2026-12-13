@@ -3,6 +3,9 @@
     uv run python -m worker serve   # FastAPI on :8100 + background job loop (the normal way)
     uv run python -m worker once    # run all due jobs, then exit (tests, cron)
     uv run python -m worker eval    # cluster-quality numbers for the weekly metric
+    uv run python -m worker cluster-eval <labels.json> [--variants baseline,umap,...] [--refine] [--local]
+    uv run python -m worker cluster-eval --template <board> [--local] > labels.json
+                                       # clustering vs hand-grouped boards (worker/cluster_eval.py)
     uv run python -m worker reanalyze  # re-run AI analysis on fallback-tagged references
     uv run python -m worker queue      # jobs waiting / running / failed, and the failed ones
     uv run python -m worker retry <job id> ... | --all   # put failed (dead-letter) jobs back
@@ -26,6 +29,13 @@ import os
 import sys
 import threading
 import time
+
+if sys.argv[1:2] == ["app"]:
+    # The desktop app runs in the background next to everything else on the computer: one BLAS thread per
+    # job (numpy / scikit-learn), set before numpy loads. Many threads per runner exhausted OpenBLAS's
+    # buffers on a busy machine and killed the process.
+    for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(_var, "1")
 
 from . import cache, logs, metrics
 from .config import load_settings
@@ -211,6 +221,76 @@ def evaluate() -> None:
         db.close()
 
 
+def cluster_eval() -> None:
+    """Hand-grouped boards vs the clustering variants (worker/cluster_eval.py). --local: the desktop
+    app's store (JUSTCREATE_HOME) instead of Supabase."""
+    import argparse
+    import dataclasses
+    import json
+    from pathlib import Path
+
+    from . import cluster_eval as ce
+
+    parser = argparse.ArgumentParser(prog="python -m worker cluster-eval")
+    parser.add_argument("labels", nargs="?")
+    parser.add_argument("--template", metavar="BOARD")
+    parser.add_argument("--variants", default=",".join(ce.DEFAULT_VARIANTS))
+    parser.add_argument("--refine", action="store_true", help="also the LLM refinement variant (one call per board)")
+    parser.add_argument("--local", action="store_true")
+    args = parser.parse_args(sys.argv[2:])
+    # Captions hold any character; a Windows console (cp1252) can't print them, so JSON goes out as UTF-8.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if not args.labels and not args.template:
+        parser.error("give a labels file, or --template <board>")
+    variants = [v.strip() for v in args.variants.split(",") if v.strip()] + (["refine"] if args.refine else [])
+    if unknown := [v for v in variants if v not in ce.VARIANTS]:
+        parser.error(f"unknown variants {unknown}; known: {', '.join(ce.VARIANTS)}")
+
+    store = None
+    if args.local:
+        from .localdb import LOCAL_USER, LocalDB
+        from .store import LocalStore
+
+        settings = load_settings(require_supabase=False, desktop=True)
+        settings = dataclasses.replace(settings, job_store="sqlite", job_db_path=os.environ.get("JOB_DB_PATH") or str(
+            Path(settings.local_home) / "jobs.db"))
+        store = LocalStore(settings.local_home)
+        db = LocalDB(store)
+
+        def resolve(board: str) -> tuple[str, str]:
+            return store.find_board(board)["id"], LOCAL_USER
+    else:
+        settings = load_settings()
+        db = Supabase(settings)
+
+        def resolve(board: str) -> tuple[str, str]:
+            rows = db.select("boards", {"id": f"eq.{board}", "select": "id,user_id"})
+            if not rows:
+                raise SystemExit(f"no board {board}")
+            return rows[0]["id"], rows[0]["user_id"]
+    try:
+        if args.template:
+            board_id, user_id = resolve(args.template)
+            print(json.dumps(ce.template(db, user_id, board_id), indent=2, ensure_ascii=False))
+            return
+        boards, user = [], None
+        for entry in ce.load(args.labels):
+            board_id, user_id = resolve(entry["board"])
+            if user not in (None, user_id):
+                raise SystemExit("all boards in one labels file must belong to one user")
+            user = user_id
+            boards.append((board_id, entry["groups"]))
+        result = ce.run(Worker(settings, db), user, boards, variants)
+        print(json.dumps(result, indent=2))
+        for name in variants:
+            m = result[name]["mean"]
+            log.info("%-12s ari %s  unclustered %s  chaining %s  clusters %s", name, m["ari"], m["unclustered"],
+                     m["chaining"], m["clusters"])
+    finally:
+        (store or db).close()
+
+
 def desktop_app() -> None:
     from .desktop import main
 
@@ -343,6 +423,9 @@ if __name__ == "__main__":
     local = {"app": desktop_app, "native-host": native_host, "register": register, "unregister": register,
              "settings": open_settings, "keys": keys, "logs": show_logs, "measure-image": measure_image,
              "measure": measure_reference}
+    if command == "cluster-eval":  # Supabase, or the local store with --local
+        cluster_eval()
+        raise SystemExit(0)
     if command in local:  # no Supabase settings needed
         local[command]()
         raise SystemExit(0)

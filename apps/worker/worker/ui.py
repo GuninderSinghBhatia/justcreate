@@ -1,5 +1,6 @@
-"""The desktop app's own page, at http://127.0.0.1:<port>/ui/: settings (gateway sign-in, API keys
-in the OS keychain, crash reports), metrics and the log viewer.
+"""The desktop app's own page, at http://127.0.0.1:<port>/ui/: the boards (saved images, clusters,
+design.md, each image's DESIGN.md, the job panel: worker/ui_board.py), settings (gateway sign-in, API
+keys in the OS keychain, crash reports), metrics and the log viewer.
 
 Who may open it: only something that can read <JUSTCREATE_HOME>/app.json. `JustCreate.exe` (the
 Start menu entry) run while the app is running posts the app.json token to POST /ui/session, gets a
@@ -121,7 +122,8 @@ def normalise_gateway(url: str) -> str:
 
 
 def mount(app: Any, *, home: Path, token: str, store=None, reload: Callable[[], Any] | None = None,
-          sessions: Sessions | None = None, http: httpx.Client | None = None) -> Sessions:
+          sessions: Sessions | None = None, http: httpx.Client | None = None, queue=None,
+          wake: Callable[[], None] | None = None) -> Sessions:
     """Adds /ui/* to the desktop app. `reload` is called after a settings change (re-reads them)."""
     sessions = sessions or Sessions()
     log_file = home / "logs" / "app.log"
@@ -142,6 +144,15 @@ def mount(app: Any, *, home: Path, token: str, store=None, reload: Callable[[], 
     def changed() -> None:
         if reload:
             reload()
+
+    def cookie_ok(request: Request) -> bool:
+        local_only(request)
+        return sessions.valid(request.cookies.get(COOKIE))
+
+    if store is not None and queue is not None:
+        from . import ui_board
+
+        ui_board.mount(app, store=store, queue=queue, signed_in=signed_in, cookie_ok=cookie_ok, headers=HEADERS, wake=wake)
 
     @app.post("/ui/session")
     def new_session(request: Request) -> dict:
@@ -173,7 +184,7 @@ def mount(app: Any, *, home: Path, token: str, store=None, reload: Callable[[], 
     @app.get("/ui/{name}")
     def static(name: str, request: Request):
         local_only(request)
-        if name not in ("app.js", "tools.js", "style.css"):
+        if name not in ("app.js", "board.js", "tools.js", "style.css"):
             raise HTTPException(404)
         return FileResponse(STATIC / name, headers=HEADERS)
 

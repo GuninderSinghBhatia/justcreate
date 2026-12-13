@@ -114,6 +114,43 @@ def structured(settings: Settings, task: str, system: str, text: str, schema: ty
     raise AssertionError("unreachable")
 
 
+class _Text(BaseModel):
+    """How a free-form reply is kept in the response cache."""
+    text: str
+
+
+MD_FENCE = re.compile(r"^\s*```(?:markdown|md)?[ \t]*\n(.*?)\n```\s*$", re.S)
+
+
+def markdown(settings: Settings, task: str, text: str, image: Image.Image | None, *, max_tokens: int = 4096,
+             max_side: int = MAX_SIDE, temperature: float = 0.2, on_text: Callable[[str], None] | None = None) -> str:
+    """A free-form reply from the HF endpoint: one user turn (the image, then `text`), no system
+    prompt, as the fine-tuned per-image model was trained (training/sft_data.py). The image is
+    always sent: that model reads screenshots. Same reliability layer, metrics and cache as
+    `structured`; reasoning and a code fence around the reply are removed."""
+    model = settings.hf_model or ""
+    images = [image] if image is not None else None
+    cache_key = cache.key("hf", model, task, "", text, _Text, images, max_tokens)
+    if (hit := cache.get(settings, cache_key, _Text)) is not None:
+        log.info("%s answer for %s from the cache", task, model)
+        return hit.text
+    jpegs = [_jpeg(image, max_side)] if image is not None else []
+
+    def call() -> str:
+        out = _hf_post(settings, model, "", text, jpegs, max_tokens, None, 0, on_text, temperature=temperature)
+        out = THINK.sub("", out).strip()
+        if fenced := MD_FENCE.match(out):
+            out = fenced.group(1).strip()
+        if not out:
+            raise RuntimeError(f"HF model returned no output ({model})")
+        return out
+
+    with metrics.llm_call("hf", model, task):
+        result = reliability.call(settings, "hf", call, tokens=estimate_tokens(task, "", text, images, max_tokens))
+    cache.put(settings, cache_key, "hf", model, _Text(text=result))
+    return result
+
+
 def estimate_tokens(task: str, system: str, text: str, images: list | None, max_tokens: int | None) -> int:
     """What one request counts against a tokens/min limit: input (~4 characters a token, ~1k a
     image) plus the output allowance, which providers like Groq count up front."""
@@ -195,9 +232,11 @@ def _hf(settings: Settings, model: str, task: str, system: str, text: str, schem
 
 
 def _hf_post(settings: Settings, model: str, system: str, text: str, jpegs: list[bytes], max_tokens: int,
-             response_format: dict | None, ask: int = 0, on_text: Callable[[str], None] | None = None) -> str:
+             response_format: dict | None, ask: int = 0, on_text: Callable[[str], None] | None = None,
+             temperature: float = 0.3) -> str:
     """`ask`: 1 when asking again after a reply that didn't parse; a new request, so a new key.
-    With `on_text` the reply is streamed (SSE) and reported as it grows."""
+    With `on_text` the reply is streamed (SSE) and reported as it grows. An empty `system` sends
+    no system message (the fine-tuned per-image model was trained without one)."""
     client = _hf_http(settings)
     content: str | list[dict] = text
     if jpegs:
@@ -207,9 +246,9 @@ def _hf_post(settings: Settings, model: str, system: str, text: str, jpegs: list
         ]
     body: dict = {
         "model": model,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": content}],
+        "messages": ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": content}],
         "max_tokens": max_tokens,
-        "temperature": 0.3,
+        "temperature": temperature,
     }
     if response_format:
         body["response_format"] = response_format
@@ -278,8 +317,9 @@ def _hf_stream(client: httpx.Client, url: str, body: dict, headers: dict, model:
             finish = choice.get("finish_reason") or finish
     out = "".join(parts)
     messages = body.get("messages") or []
-    _hf_usage(usage, json.dumps(messages[0].get("content", "")) if messages else "",
-              json.dumps(messages[-1].get("content", "")) if len(messages) > 1 else "", out)
+    system_part = messages[0].get("content", "") if len(messages) > 1 else ""
+    _hf_usage(usage, json.dumps(system_part) if system_part else "",
+              json.dumps(messages[-1].get("content", "")) if messages else "", out)
     if not done and not finish:
         raise httpx.RemoteProtocolError("HF stream ended before the reply was complete")
     if not out:

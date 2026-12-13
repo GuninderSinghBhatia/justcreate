@@ -14,8 +14,12 @@ Settings come from settings.json + the OS keychain (config.load_settings(desktop
 JSON lines in <JUSTCREATE_HOME>/logs/app.log (redacted: worker/logs.py); uncaught exceptions go to
 <JUSTCREATE_HOME>/crashes (worker/crash.py), sent only if the user turned crash reports on.
 
-Not here yet: the AI job handlers still read Supabase, so local images aren't analysed yet; the
-board UI is a later phase.
+The AI pipeline runs here too (Pipeline): the same job handlers as the online worker (worker/jobs.py)
+on the local store through worker/localdb.py, from the SQLite queue. Every saved image is analysed
+(measure → model → tags), boards are clustered once 6 images are analysed, and design.md (per board or
+cluster) and one image's DESIGN.md (the fine-tuned per-image model, worker/design.py) are written on
+request from the board page (/ui/, worker/ui.py). CLIP isn't in the installer: clustering compares tags
+and captions there (worker/embed.py NoClip).
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ import secrets
 import socket
 import sys
 import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -38,7 +43,86 @@ from .version import APP_NAME, APP_VERSION
 log = logging.getLogger("worker.desktop")
 
 
-def create_app(settings, token: str, home: Path):
+SWEEP_SECONDS = 600  # images saved while no job could be queued, and fallback-tagged ones, are picked up this often
+
+
+class Pipeline:
+    """Runs queued jobs in a background thread: woken at once by wake(), else every `poll` seconds."""
+
+    def __init__(self, settings, store, queue, poll: float = 2.0):
+        from .jobs import Worker
+        from .localdb import LocalDB
+
+        self.db = LocalDB(store)
+        self.store = store
+        self.worker = Worker(settings, self.db, queue)
+        self.poll = poll
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def queue(self):
+        return self.worker.queue
+
+    def use(self, settings) -> None:
+        """New settings (the settings page saved something): the next job runs with them."""
+        self.worker.settings = settings
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._loop, name="pipeline", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 10.0) -> None:
+        self._stop.set()
+        self._wake.set()
+        if self._thread:
+            self._thread.join(timeout)
+
+    def sweep(self) -> int:
+        """Queues analysis for images that have none and no open job (saved while the queue was
+        full, or before this version), plus a new try for fallback-tagged ones."""
+        from .localdb import LOCAL_USER
+        from .queue import PRIORITY_BACKGROUND, QueueFull
+
+        done = {r["ref_id"] for r in self.store.query("select ref_id from records where tbl = 'analyses'")}
+        queued = 0
+        for image in self.store.query("select id from images order by created_at"):
+            if image["id"] in done or self.queue.has_open("analyze", [image["id"]]):
+                continue
+            try:
+                if self.queue.enqueue(LOCAL_USER, "analyze", reference_id=image["id"], priority=PRIORITY_BACKGROUND) == "queued":
+                    queued += 1
+            except QueueFull:
+                break
+        try:
+            queued += self.worker.requeue_fallbacks()
+        except Exception:  # noqa: BLE001 - a sweep that fails is tried again next time
+            log.exception("re-queueing fallback analyses failed")
+        return queued
+
+    def _loop(self) -> None:
+        from . import llm
+
+        threading.Thread(target=lambda: llm.warm_up(self.worker.settings), name="hf-warm-up", daemon=True).start()
+        last_sweep = float("-inf")
+        while not self._stop.is_set():
+            if time.monotonic() - last_sweep > SWEEP_SECONDS:
+                last_sweep = time.monotonic()
+                if n := self.sweep():
+                    log.info("sweep queued %d analyses", n)
+            try:
+                self.worker.run_due()
+            except Exception:  # noqa: BLE001 - the loop must survive anything a job does
+                log.exception("running jobs failed")
+            self._wake.wait(self.poll)
+            self._wake.clear()
+
+
+def create_app(settings, token: str, home: Path, *, pipeline: bool = True):
     from fastapi import FastAPI
 
     from . import crash, metrics, tools_api, ui
@@ -51,6 +135,7 @@ def create_app(settings, token: str, home: Path):
     store = LocalStore(str(home))
     queue = open_queue(settings)
     app.state.settings = settings
+    app.state.pipeline = Pipeline(settings, store, queue) if pipeline else None
 
     @app.get("/health")
     def health() -> dict:
@@ -62,11 +147,14 @@ def create_app(settings, token: str, home: Path):
         app.state.settings = dataclasses.replace(fresh, local_home=str(home), local_store=True, job_store="sqlite",
                                                  job_db_path=settings.job_db_path)
         crash.configure(fresh.crash_report_url, fresh.crash_reports)
+        if app.state.pipeline:
+            app.state.pipeline.use(app.state.settings)
 
     # Every model call's token counts land in the daily `usage` table.
     metrics.add_sink(lambda r: store.record_usage(r.provider, r.model, r.task, r.input_tokens, r.output_tokens))
-    mount(app, SyncService(store, settings, queue=queue), token=token)
-    sessions = ui.mount(app, home=home, token=token, store=store, reload=reload)
+    wake = app.state.pipeline.wake if app.state.pipeline else None
+    mount(app, SyncService(store, settings, queue=queue, analyze=pipeline, on_queued=wake), token=token)
+    sessions = ui.mount(app, home=home, token=token, store=store, reload=reload, queue=queue, wake=wake)
     tools_api.mount(app, token=token, sessions=sessions)  # Color and Font tools: /tools/*, /ui/api/tools/*
     app.state.store = store
     return app
@@ -144,7 +232,12 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[2:] if argv is None and sys.argv[1:2] == ["app"] else (argv if argv is not None else sys.argv[1:])
     settings = load_settings(require_supabase=False, desktop=True)
     home = Path(settings.local_home)
-    settings = dataclasses.replace(settings, local_store=True, job_store="sqlite")
+    env = _env()
+    settings = dataclasses.replace(
+        settings, local_store=True, job_store="sqlite",
+        # Everything in the app's own home unless set on purpose.
+        job_db_path=env.get("JOB_DB_PATH") or str(home / "jobs.db"),
+        llm_cache_path=env.get("LLM_CACHE_PATH") or str(home / "llm_cache.db"))
     _logging(home)
     if running := already_running(home):
         log.info("already running (pid %s, port %s)", running.get("pid"), running.get("port"))
@@ -162,11 +255,16 @@ def main(argv: list[str] | None = None) -> int:
     stop = threading.Event()
     updater.start(updater.UpdateConfig.from_env(_env()), stop)
     log.info("%s %s on 127.0.0.1:%d, library %s", APP_NAME, APP_VERSION, port, home)
+    from . import cache
+
+    cache.purge(settings)
+    app.state.pipeline.start()
     server = uvicorn.Server(uvicorn.Config(app, log_config=None, log_level="warning", access_log=False))
     try:
         server.run(sockets=[sock])
     finally:
         stop.set()
+        app.state.pipeline.stop()
         clear_app_info(home, token)
         app.state.store.close()
     return 0

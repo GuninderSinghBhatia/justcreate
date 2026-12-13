@@ -155,6 +155,24 @@ class Settings:
     sync_max_image_bytes: int = 50_000_000  # SYNC_MAX_IMAGE_MB
     # Measure tools (worker/measure.py). MEASURE_FONTS=0: images with no DOM data skip OCR (seconds per image).
     measure_fonts: bool = True
+    # EMBEDDINGS=off: no CLIP image/caption embeddings (clustering then compares tags and captions only).
+    # "auto" (default): CLIP when open_clip + torch are installed; the desktop installer leaves them out.
+    embeddings: str = "auto"
+    # Clustering (worker/cluster.py, COLOR_FONT_TOOLS.md Part 2). CLUSTER_METHOD=legacy: the earlier
+    # grouping (HDBSCAN on the distance, min_samples=1). CLUSTER_REFINE=1: an LLM review of the
+    # suggestions (off by default: it lowered ARI on the one labelled board, see docs/PROGRESS.md).
+    # CLUSTER_LEARN=0: fixed blend weights even when the user's decisions could fit them.
+    # CLUSTER_STYLE_PASS=0: no named-style grouping first; similarity groups the whole board.
+    cluster_method: str = "umap"
+    cluster_selection: str = "eom"  # CLUSTER_SELECTION=leaf: finer families (split real ones on synthetic boards)
+    cluster_refine: bool = False
+    cluster_learn: bool = True
+    cluster_style_pass: bool = True
+    # STRUCTURE_MODEL: a DINOv2 model from timm (e.g. vit_small_patch14_dinov2.lvd142m) for a layout /
+    # composition embedding blended into clustering. Off when empty (the default).
+    structure_model: str | None = None
+    # AUTO_DESIGN=1: every analysed image also gets its own DESIGN.md (worker/design.py) without a click.
+    auto_design: bool = False
     # Observability (worker/logs.py, worker/crash.py).
     log_format: str = "text"  # LOG_FORMAT=json: JSON lines on the console too (the desktop app's file is always JSON)
     crash_reports: bool = False  # the user opted in (settings screen / CRASH_REPORTS=1)
@@ -241,6 +259,14 @@ def load_settings(require_supabase: bool = True, desktop: bool = False) -> Setti
         local_store=env.get("LOCAL_STORE", "").strip().lower() in ("1", "true", "yes"),
         sync_max_image_bytes=int(float(env.get("SYNC_MAX_IMAGE_MB", "50")) * 1_000_000),
         measure_fonts=env.get("MEASURE_FONTS", "1").strip().lower() not in ("0", "false", "no"),
+        cluster_method="legacy" if env.get("CLUSTER_METHOD", "").strip().lower() == "legacy" else "umap",
+        cluster_selection="leaf" if env.get("CLUSTER_SELECTION", "").strip().lower() == "leaf" else "eom",
+        cluster_refine=env.get("CLUSTER_REFINE", "").strip().lower() in ("1", "true", "yes", "on"),
+        cluster_style_pass=env.get("CLUSTER_STYLE_PASS", "1").strip().lower() not in ("0", "false", "no", "off"),
+        cluster_learn=env.get("CLUSTER_LEARN", "1").strip().lower() not in ("0", "false", "no", "off"),
+        structure_model=(env.get("STRUCTURE_MODEL") or "").strip() or None,
+        auto_design=env.get("AUTO_DESIGN", "").strip().lower() in ("1", "true", "yes"),
+        embeddings="off" if env.get("EMBEDDINGS", "").strip().lower() in ("0", "off", "false", "no") else "auto",
         llm_concurrency={p: int(env.get(f"{p.upper()}_CONCURRENCY") or env.get("LLM_CONCURRENCY") or "2") for p in PROVIDERS},
         log_format=(env.get("LOG_FORMAT") or "text").strip().lower(),
         crash_reports=env.get("CRASH_REPORTS", "").strip().lower() in ("1", "true", "yes"),

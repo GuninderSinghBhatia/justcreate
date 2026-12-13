@@ -95,6 +95,50 @@ MIGRATIONS: list[str] = [
     """
     alter table images add column measured text
     """,
+    # 3: the AI pipeline runs on local images (worker/localdb.py): card thumbnails, when a board was
+    #    last clustered, clusters with a summary and a rejected state, member scores, and `records`
+    #    for what the jobs write (analyses, embeddings, design.md versions, per-image DESIGN.md).
+    #    clusters / cluster_images are rebuilt (SQLite can't change a check constraint): new tables,
+    #    rows copied, old ones dropped, new ones renamed (references follow the rename).
+    """
+    alter table images add column thumbnail text;
+    alter table boards add column clustered_at text;
+    create table clusters_v3 (
+      id         text primary key,
+      board_id   text not null references boards (id) on delete cascade,
+      name       text,
+      ai_name    text,
+      summary    text,
+      source     text not null default 'ai' check (source in ('ai', 'user')),
+      status     text not null default 'suggested' check (status in ('suggested', 'accepted', 'rejected')),
+      created_at text not null
+    );
+    create table cluster_images_v3 (
+      cluster_id text not null references clusters_v3 (id) on delete cascade,
+      image_id   text not null references images (id) on delete cascade,
+      score      real not null default 1,
+      primary key (cluster_id, image_id)
+    );
+    insert into clusters_v3 (id, board_id, name, ai_name, source, status, created_at)
+      select id, board_id, name, name, source, status, created_at from clusters;
+    insert into cluster_images_v3 (cluster_id, image_id) select cluster_id, image_id from cluster_images;
+    drop table cluster_images;
+    drop table clusters;
+    alter table clusters_v3 rename to clusters;
+    alter table cluster_images_v3 rename to cluster_images;
+    create index clusters_board_idx on clusters (board_id);
+    create table records (
+      tbl        text not null,
+      id         text not null,
+      board_id   text,
+      ref_id     text,
+      data       text not null,
+      created_at text not null,
+      primary key (tbl, id)
+    );
+    create index records_board_idx on records (tbl, board_id);
+    create index records_ref_idx on records (tbl, ref_id)
+    """,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 
@@ -149,6 +193,35 @@ class LocalStore:
                     self._db.execute("rollback")
                     raise
             return SCHEMA_VERSION
+
+    # ---------- raw access (worker/localdb.py) ----------
+
+    def query(self, sql: str, args: tuple | dict = ()) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._db.execute(sql, args).fetchall()]
+
+    def execute(self, sql: str, args: tuple | dict = ()) -> int:
+        """Runs one write; returns the rows changed."""
+        with self._lock:
+            return self._db.execute(sql, args).rowcount
+
+    def transaction(self):
+        """`with store.transaction():` several writes as one (BEGIN IMMEDIATE … COMMIT / ROLLBACK)."""
+        store = self
+
+        class _Tx:
+            def __enter__(self):
+                store._lock.acquire()
+                store._db.execute("begin immediate")
+
+            def __exit__(self, kind, *_):
+                try:
+                    store._db.execute("rollback" if kind else "commit")
+                finally:
+                    store._lock.release()
+                return False
+
+        return _Tx()
 
     @property
     def version(self) -> int:
@@ -290,6 +363,29 @@ class LocalStore:
             # A cluster belongs to one board: an image leaving the board leaves its clusters.
             self._db.execute("delete from cluster_images where image_id = ? and cluster_id in "
                              "(select id from clusters where board_id != ?)", (image_id, board_id))
+
+    def delete_image(self, image_id: str) -> None:
+        """Removes the image's row and what the jobs wrote about it; the file goes too unless
+        another row still points at it (never, while sha256 is unique)."""
+        image = self.image(image_id)
+        with self.transaction():
+            self._db.execute("delete from records where ref_id = ?", (image_id,))
+            self._db.execute("delete from images where id = ?", (image_id,))
+        for rel in (image["path"], image.get("thumbnail")):
+            if rel and not self.query("select 1 from images where path = ? or thumbnail = ?", (rel, rel)):
+                (self.home / rel).unlink(missing_ok=True)
+
+    def delete_board(self, board_id: str, move_to: str | None = None) -> None:
+        """Deletes a board (not the Inbox). Its images move to `move_to`, else to the Inbox."""
+        board = self.board(board_id)
+        if board["is_inbox"]:
+            raise ValueError("the Inbox can't be deleted")
+        target = move_to or self.inbox()["id"]
+        for image in self.images(board_id):
+            self.move_image(image["id"], target)
+        with self.transaction():
+            self._db.execute("delete from records where board_id = ?", (board_id,))
+            self._db.execute("delete from boards where id = ?", (board_id,))
 
     # ---------- clusters ----------
 

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>JustCreate</title>
   <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/board.js" defer></script>
   <script src="/ui/tools.js" defer></script>
   <script src="/ui/app.js" defer></script>
 </head>
@@ -13,8 +14,9 @@
     <h1>JustCreate</h1>
     <span id="version" class="muted"></span>
     <nav>
-      <button data-tab="settings" class="tab active">Settings</button>
+      <button data-tab="boards" class="tab active">Boards</button>
       <button data-tab="tools" class="tab">Tools</button>
+      <button data-tab="settings" class="tab">Settings</button>
       <button data-tab="metrics" class="tab">Metrics</button>
       <button data-tab="logs" class="tab">Logs</button>
     </nav>
@@ -22,7 +24,56 @@
   <p id="flash" role="status" hidden></p>
 
   <main>
-    <section id="settings" class="panel">
+    <section id="boards" class="panel board-layout">
+      <aside class="sidebar">
+        <h2>Boards</h2>
+        <ul id="board-list" class="board-list"></ul>
+        <form id="new-board" class="row">
+          <input name="name" placeholder="New board" maxlength="120" aria-label="New board name">
+          <button type="submit">Add</button>
+        </form>
+        <p class="muted small">Drag an image onto a board to move it.</p>
+        <h2 class="jobs-title">Jobs</h2>
+        <p id="job-counts" class="muted small"></p>
+        <ol id="job-list" class="job-list"></ol>
+      </aside>
+      <div class="board-main">
+        <div id="board-head" class="board-head"></div>
+        <div id="clusters" class="clusters"></div>
+        <div id="grid" class="grid"></div>
+      </div>
+      <aside id="detail" class="detail" hidden>
+        <button id="detail-close" type="button" class="close" aria-label="Close">✕</button>
+        <div id="detail-body"></div>
+      </aside>
+    </section>
+
+    <section id="tools" class="panel" hidden>
+      <article>
+        <h2>Colors and fonts in an image</h2>
+        <p class="muted">Exact colours and look-alike fonts, measured on this computer. Click the image for one pixel's colour; drag to measure only a region.</p>
+        <label id="tool-drop" class="tool-drop">Drop an image here, paste one, or <span class="link">choose a file</span>
+          <input id="tool-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+        </label>
+        <div id="tool-stage" hidden>
+          <div class="row tool-actions">
+            <button id="tool-run-color" type="button">Colors</button>
+            <button id="tool-run-font" type="button">Find font</button>
+            <span id="tool-region-label" class="muted small"></span>
+            <button id="tool-clear-region" type="button">Whole image</button>
+          </div>
+          <div id="tool-pick" class="tool-row wrap"></div>
+          <div class="tool-frame">
+            <canvas id="tool-canvas"></canvas>
+            <div id="tool-region" class="tool-region" hidden></div>
+            <div id="tool-boxes"></div>
+          </div>
+        </div>
+      </article>
+      <div id="tool-results"></div>
+    </section>
+
+    <section id="settings" class="panel" hidden>
       <article>
         <h2>JustCreate model</h2>
         <p class="muted">Sign in to use the JustCreate model for cluster names and design.md. The token is kept in your system keychain.</p>
@@ -69,31 +120,6 @@
         <label class="check"><input id="crash" type="checkbox"> Send crash reports</label>
         <p class="muted">A report holds the app version, your OS and where in the code it failed. Never your images, prompts, keys or files. Reports are always kept in <code id="crash-folder"></code>; nothing is sent unless this is on. <span id="crash-pending"></span></p>
       </article>
-    </section>
-
-    <section id="tools" class="panel" hidden>
-      <article>
-        <h2>Colors and fonts in an image</h2>
-        <p class="muted">Exact colours and look-alike fonts, measured on this computer. Click the image for one pixel's colour; drag to measure only a region.</p>
-        <label id="tool-drop" class="tool-drop">Drop an image here, paste one, or <span class="link">choose a file</span>
-          <input id="tool-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
-        </label>
-        <div id="tool-stage" hidden>
-          <div class="row tool-actions">
-            <button id="tool-run-color" type="button">Colors</button>
-            <button id="tool-run-font" type="button">Find font</button>
-            <span id="tool-region-label" class="muted small"></span>
-            <button id="tool-clear-region" type="button">Whole image</button>
-          </div>
-          <div id="tool-pick" class="tool-row wrap"></div>
-          <div class="tool-frame">
-            <canvas id="tool-canvas"></canvas>
-            <div id="tool-region" class="tool-region" hidden></div>
-            <div id="tool-boxes"></div>
-          </div>
-        </div>
-      </article>
-      <div id="tool-results"></div>
     </section>
 
     <section id="metrics" class="panel" hidden>

@@ -1,4 +1,7 @@
-"""Job handlers: `analyze` (palette + vision tags + CLIP embeddings + thumbnail), `cluster`, `spec`."""
+"""Job handlers: `analyze` (palette + vision tags + CLIP embeddings + thumbnail), `cluster`, `spec`,
+and `design` (one image's DESIGN.md from the fine-tuned per-image model: worker/design.py).
+
+`db` is the Supabase client online, or worker.localdb.LocalDB in the desktop app: same calls."""
 
 from __future__ import annotations
 
@@ -7,17 +10,31 @@ import io
 import logging
 import threading
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 import numpy as np
 from PIL import Image
 
-from . import logs, measure, metrics, reliability, vision
-from .cluster import filter_known, similarity, style_groups, suggest_from_similarity
+from . import design, logs, measure, metrics, refine, reliability, vision
+from .cluster import (
+    LEGACY_WEIGHTS,
+    SIM_WEIGHTS,
+    Suggestion,
+    blend,
+    filter_known,
+    fit_weights,
+    pair_labels,
+    pair_rows,
+    part_similarities,
+    style_groups,
+    suggest_from_similarity,
+)
 from .config import Settings
 from .db import Supabase, in_list, owned_path
-from .embed import get_clip
+from .embed import get_clip, get_structure
+from .features import design_features, layout_metrics
 from .naming import name_clusters
 from .palette import extract_palette
 from .queue import PRIORITY_BACKGROUND, PRIORITY_NORMAL, JobQueue, QueueFull, open_queue
@@ -32,8 +49,23 @@ FIRST_CLUSTER_AT = 6  # a board gets its first clustering once this many referen
 _style_matrix: tuple[str, np.ndarray] | None = None  # (CLIP version, style prompt embeddings), built once
 PROGRESS_SECONDS = 1.5  # a streaming design.md is written to its job row at most this often
 HEARTBEAT_SECONDS = 120  # a running job touches its row this often; the queue reclaims rows quiet for 10 min
+REFRESH_MAX = 300  # references re-embedded / re-measured per clustering run (the rest wait for the next)
+LEARN_BOARDS = 20  # other boards whose decisions are read when this board has too few to fit the blend
+LEARN_REFS = 200  # decided references read per other board
 REQUEUE_BACKOFF = timedelta(days=1)  # a fallback-tagged reference gets another analysis at most this often
 Image.MAX_IMAGE_PIXELS = 60_000_000  # bigger images (≈ 8000×7500) raise on decode instead of exhausting memory
+
+
+@dataclass
+class ClusterPlan:
+    """What a clustering run would write: (suggestion, name, summary) per new cluster, and the
+    suggested AI clusters it replaces. `weights`: the blend used (learned or default)."""
+    ids: list[str]
+    named: list[tuple[Suggestion, str, str | None]]
+    stale: list[str]
+    by_style: int
+    weights: dict[str, float]
+    edits: list[str] = field(default_factory=list)
 
 
 class Defer(Exception):
@@ -142,12 +174,20 @@ class Worker:
         try:
             if job["kind"] == "analyze":
                 self.analyze(job["user_id"], job["reference_id"])
+                if self.settings.auto_design:
+                    try:
+                        self.queue.enqueue(job["user_id"], "design", reference_id=job["reference_id"],
+                                           priority=PRIORITY_BACKGROUND)
+                    except QueueFull:
+                        log.warning("queue full: DESIGN.md for %s not queued", job["reference_id"])
             elif job["kind"] == "cluster":
                 self.cluster(job["user_id"], job["board_id"])
             elif job["kind"] == "spec":
                 self._wait_for_analyses(job["board_id"])
                 run_spec_job(self.settings, self.db, job["user_id"], job["board_id"], job.get("params") or {}, job["id"],
                              progress=self._progress(job))
+            elif job["kind"] == "design":
+                self.design(job["user_id"], job["reference_id"], job.get("params") or {}, progress=self._progress(job))
             self._finish(job, {"status": "done", "error": None})
             metrics.job_done(job["kind"], True, time.monotonic() - started)
             log.info("job %s %s done", job["kind"], job["id"])
@@ -210,8 +250,9 @@ class Worker:
                 analysis_row["observed"] = {**(cached.get("observed") or {}), "measured": dom.model_dump()}
         else:
             # Measured by code before the model call: the model is given these values to copy.
-            measured = measure.measure(self._measure_image(ref, user_id, image, meta), meta.get("measured"),
-                                       fonts=self.settings.measure_fonts)
+            measure_image = self._measure_image(ref, user_id, image, meta)
+            measured = measure.measure(measure_image, meta.get("measured"), fonts=self.settings.measure_fonts)
+            layout = _layout(measure_image or image, measured.colors.get("canvas") if measured is not None else None)
             palette = extract_palette(image) if image is not None else []
             if not palette and measured is not None:
                 palette = [s.hex for s in measured.palette[:8]]
@@ -241,7 +282,8 @@ class Worker:
                 "components": _clean(result.observed.components),
                 "effects": _clean(result.observed.effects),
                 "observed": {**result.observed.model_dump(),
-                             **({"measured": measured.model_dump()} if measured is not None else {})},
+                             **({"measured": measured.model_dump()} if measured is not None else {}),
+                             **({"layout_metrics": layout} if layout is not None else {})},
                 "inferred": result.inferred.model_dump(),
                 "raw": result.model_dump(),
                 "image_hash": image_hash,
@@ -251,15 +293,18 @@ class Worker:
         upgraded = bool(before) and _fallback(before[0]) and not _fallback(analysis_row)
 
         clip = get_clip(self.settings)
-        text = " ".join(filter(None, [analysis_row.get("caption"), ", ".join(analysis_row.get("tags") or []),
-                                      ", ".join(analysis_row.get("mood") or [])]))
-        self.db.insert("embeddings", {
+        text = _embed_text(analysis_row)
+        row = {
             "reference_id": reference_id,
             "user_id": user_id,
             "model_version": clip.version,
             "image_embedding": _vec(clip.image(image)) if image is not None else None,
-            "text_embedding": _vec(clip.text(text)) if text else None,
-        }, upsert_on="reference_id")
+            "text_embedding": _vec(clip.text(text)) if text else None,  # NoClip: both None
+        }
+        if (structure := get_structure(self.settings)) is not None:  # columns from migration 0011
+            row["structure_embedding"] = _vec(structure.image(image)) if image is not None else None
+            row["structure_version"] = structure.version
+        self.db.insert("embeddings", row, upsert_on="reference_id")
 
         if image is not None and raw is not None and ref.get("thumbnail_path") == ref.get("file_path"):
             self._make_thumbnail(ref, image, len(raw))
@@ -358,66 +403,45 @@ class Worker:
         if ids and self.queue.has_open("analyze", ids):
             raise Defer("references on this board are still being analysed", seconds=30)
 
+    # ---------- design (one image's DESIGN.md) ----------
+
+    def design(self, user_id: str, reference_id: str, params: dict, progress=None) -> None:
+        """Screenshot + Measured JSON → DESIGN.md (worker/design.py), saved in `image_designs`.
+        Waits for the image's analysis, whose measurements it reuses (no second OCR)."""
+        if self.queue.has_open("analyze", [reference_id]):
+            raise Defer("the image is still being analysed", seconds=15)
+        rows = self.db.select("references", {"id": f"eq.{reference_id}", "user_id": f"eq.{user_id}", "select": "*"})
+        if not rows:
+            return
+        ref = rows[0]
+        meta = ref.get("metadata") or {}
+        image = None
+        path = owned_path(ref.get("file_path"), user_id) or owned_path(ref.get("thumbnail_path"), user_id)
+        if path:
+            image = _open(self.db.download(path))
+        analysis = self.db.select("analyses", {"reference_id": f"eq.{reference_id}", "select": "observed", "limit": "1"})
+        measured = measure.parse(((analysis[0].get("observed") or {}).get("measured")) if analysis else None)
+        if measured is None:
+            measured = measure.measure(image, meta.get("measured"), fonts=self.settings.measure_fonts)
+        context = {"title": ref.get("title"), "host": urlparse(ref.get("page_url") or ref.get("source_url") or "").hostname}
+        fresh = _fresh(params, reference_id)
+        with fresh:
+            markdown, model, kind = design.write(self.settings, image, measured, context=context, progress=progress)
+        self.db.insert("image_designs", {"reference_id": reference_id, "user_id": user_id, "markdown": markdown,
+                                         "model": model, "kind": kind, "updated_at": _now()}, upsert_on="reference_id")
+        log.info("DESIGN.md for %s written (%s, %s)", reference_id, kind, model)
+
     # ---------- cluster ----------
 
     def cluster(self, user_id: str, board_id: str) -> None:
-        items = self.db.select("board_items", {"board_id": f"eq.{board_id}", "user_id": f"eq.{user_id}", "select": "reference_id"})
-        ids_on_board = [i["reference_id"] for i in items]
-        if not ids_on_board:
+        plan = self.plan_clusters(user_id, board_id)
+        if plan is None:
             return
-        self._wait_for_analyses(board_id, ids_on_board)
-        emb = self.db.select("embeddings", {"reference_id": in_list(ids_on_board), "user_id": f"eq.{user_id}", "select": "reference_id,image_embedding,text_embedding"})
-        ana = {a["reference_id"]: a for a in self.db.select("analyses", {
-            "reference_id": in_list(ids_on_board), "user_id": f"eq.{user_id}",
-            "select": "reference_id,tags,mood,components,effects,caption,model_version,inferred,picked:raw->design_styles"})}
-
-        ids, images, texts = [], [], []
-        for e in emb:
-            img, txt = _parse_vec(e["image_embedding"]), _parse_vec(e["text_embedding"])
-            if img is None and txt is None:
-                continue
-            ids.append(e["reference_id"])
-            images.append(img)
-            # Fallback analyses (no model) carry generic tags: those would group references by the
-            # gap in their data, so they are compared on the picture alone.
-            texts.append(None if _fallback(ana.get(e["reference_id"])) else txt)
-        tags = {r: [] if _fallback(ana.get(r)) else (ana[r].get("tags") or []) + (ana[r].get("mood") or []) for r in ids}
-        sim_tags = [tags[r] + ([] if _fallback(ana.get(r)) else ana[r].get("components") or []) for r in ids]
-
-        existing = self.db.select("clusters", {"board_id": f"eq.{board_id}", "select": "id,name,status,source,cluster_members(reference_id)"})
-        members_of = lambda c: {m["reference_id"] for m in c["cluster_members"]}  # noqa: E731
-        rejected = [members_of(c) for c in existing if c["status"] == "rejected"]
-        protected = [members_of(c) for c in existing if c["status"] == "accepted" or c["source"] == "user"]
-
-        # 1. By named design style (ASCII Art, Neo-Brutalism, …): each reference's styles are scored
-        #    and saved with its analysis; a style shared by 2+ references is a cluster.
-        calls = self._style_calls(ids, images, texts, ana)
-        self._save_styles(ids, calls, ana)
-        stale = [c["id"] for c in existing if c["status"] == "suggested" and c["source"] == "ai"]
-        keep_names = {c["name"].lower() for c in existing if c["id"] not in stale}
-        groups = [g for g in style_groups(ids, calls) if BY_KEY[g.style].name.lower() not in keep_names]
-        kept = {id(s) for s in filter_known([g.suggestion for g in groups], rejected, protected)}
-        named = [(g.suggestion, BY_KEY[g.style].name, _style_summary(g.style)) for g in groups if id(g.suggestion) in kept]
-
-        # 2. What no style covers: grouped by look, as before, and named by the model.
-        covered = {r for g in groups for r in g.suggestion.members}
-        rest = [i for i, r in enumerate(ids) if r not in covered]
-        leftover = []
-        if len(rest) >= 4:
-            sim = similarity(images, texts, sim_tags)[np.ix_(rest, rest)]
-            leftover = filter_known(suggest_from_similarity([ids[i] for i in rest], sim, tags), rejected, protected)
-        names = name_clusters(self.settings, [
-            {"tags": [tags.get(r, []) for r in s.members], "captions": [ana.get(r, {}).get("caption") for r in s.members]}
-            for s in leftover
-        ], [c["name"] for c in existing if c["id"] not in stale] + [n for _, n, _ in named])
-        named += [(s, name, summary) for s, (name, summary) in zip(leftover, names)]
-        suggestions = [s for s, _, _ in named]
-
         # Replace only previous *suggestions*; accepted, user-made and rejected clusters stay.
-        if stale:
-            self.db.delete("clusters", {"id": in_list(stale)})
+        if plan.stale:
+            self.db.delete("clusters", {"id": in_list(plan.stale)})
 
-        for s, name, summary in named:
+        for s, name, summary in plan.named:
             created = self.db.insert("clusters", {
                 "board_id": board_id, "user_id": user_id, "name": name, "ai_name": name,
                 "summary": summary, "status": "suggested", "source": "ai",
@@ -427,14 +451,222 @@ class Worker:
                 for r, score in s.members.items()
             ])
         self.db.update("boards", {"id": f"eq.{board_id}"}, {"clustered_at": _now()})
-        log.info("board %s: %d references → %d suggestions (%d by style)", board_id, len(ids), len(suggestions), len(named) - len(leftover))
+        log.info("board %s: %d references → %d suggestions (%d by style), weights %s", board_id, len(plan.ids),
+                 len(plan.named), plan.by_style, plan.weights)
+
+    def plan_clusters(self, user_id: str, board_id: str, *, method: str | None = None, design_features_on: bool = True,
+                      learn: bool | None = None, refine_on: bool | None = None, name: bool = True,
+                      style_pass: bool | None = None) -> ClusterPlan | None:
+        """The clusters a run would suggest, without writing them (cluster_eval runs variants).
+        Defaults follow the settings; `method="legacy"` with `design_features_on=False` is the
+        earlier algorithm (the eval's baseline)."""
+        method = method or self.settings.cluster_method
+        learn = self.settings.cluster_learn if learn is None else learn
+        refine_on = self.settings.cluster_refine if refine_on is None else refine_on
+        style_pass = self.settings.cluster_style_pass if style_pass is None else style_pass
+        items = self.db.select("board_items", {"board_id": f"eq.{board_id}", "user_id": f"eq.{user_id}", "select": "reference_id"})
+        ids_on_board = [i["reference_id"] for i in items]
+        if not ids_on_board:
+            return None
+        self._wait_for_analyses(board_id, ids_on_board)
+        structure = get_structure(self.settings)
+        columns = "reference_id,model_version,image_embedding,text_embedding" + (
+            ",structure_embedding,structure_version" if structure is not None else "")
+        emb = {e["reference_id"]: e for e in self.db.select("embeddings", {
+            "reference_id": in_list(ids_on_board), "user_id": f"eq.{user_id}", "select": columns})}
+        ana = {a["reference_id"]: a for a in self.db.select("analyses", {
+            "reference_id": in_list(ids_on_board), "user_id": f"eq.{user_id}",
+            "select": "reference_id,tags,mood,components,effects,caption,palette,observed,model_version,inferred,"
+                      "picked:raw->design_styles"})}
+        self._refresh(user_id, [r for r in ids_on_board if r in emb], emb, ana, structure, design_features_on)
+
+        ids, images, texts, structures, feats = self._inputs(ids_on_board, emb, ana, structure, design_features_on)
+        tags = {r: [] if _fallback(ana.get(r)) else (ana[r].get("tags") or []) + (ana[r].get("mood") or []) for r in ids}
+        sim_tags = [tags[r] + ([] if _fallback(ana.get(r)) else ana[r].get("components") or []) for r in ids]
+
+        existing = self.db.select("clusters", {"board_id": f"eq.{board_id}", "select": "id,name,status,source,cluster_members(reference_id)"})
+        members_of = lambda c: {m["reference_id"] for m in c["cluster_members"]}  # noqa: E731
+        rejected = [members_of(c) for c in existing if c["status"] == "rejected"]
+        protected = [members_of(c) for c in existing if c["status"] == "accepted" or c["source"] == "user"]
+        stale = [c["id"] for c in existing if c["status"] == "suggested" and c["source"] == "ai"]
+        keep_names = {c["name"].lower() for c in existing if c["id"] not in stale}
+
+        # 1. By named design style (ASCII Art, Neo-Brutalism, …): each reference's styles are scored
+        #    and saved with its analysis; a style shared by 2+ references is a cluster.
+        calls = self._style_calls(ids, images, texts, ana)
+        if name:  # a dry run (cluster_eval) leaves the stored styles alone
+            self._save_styles(ids, calls, ana)
+        groups = [g for g in style_groups(ids, calls) if BY_KEY[g.style].name.lower() not in keep_names] if style_pass else []
+        kept = {id(s) for s in filter_known([g.suggestion for g in groups], rejected, protected)}
+        named = [(g.suggestion, BY_KEY[g.style].name, _style_summary(g.style)) for g in groups if id(g.suggestion) in kept]
+
+        # 2. What no style covers: grouped by look (picture, captions, tags, palette, type, layout).
+        weights = dict(SIM_WEIGHTS if design_features_on else LEGACY_WEIGHTS)
+        covered = {r for g in groups for r in g.suggestion.members}
+        rest = [i for i, r in enumerate(ids) if r not in covered]
+        leftover = []
+        if len(rest) >= 4:
+            parts = part_similarities(images, texts, sim_tags, feats if design_features_on else None,
+                                      structures if structure is not None else None)
+            if learn:
+                # The user's own decisions (accepted, own and rejected clusters) fit the blend: this
+                # board's first, then the user's other boards' when this one has too few (§12.4).
+                rows = pair_rows(parts, pair_labels(ids, protected, rejected))
+                learned = fit_weights(rows) or fit_weights(
+                    rows + self._user_pair_rows(user_id, board_id, structure, design_features_on))
+                if learned:
+                    weights = learned
+            sim = blend(parts, weights)[np.ix_(rest, rest)]
+            leftover = filter_known(suggest_from_similarity([ids[i] for i in rest], sim, tags, method=method,
+                                                            selection=self.settings.cluster_selection),
+                                    rejected, protected)
+        names = name_clusters(self.settings, [
+            {"tags": [tags.get(r, []) for r in s.members], "captions": [ana.get(r, {}).get("caption") for r in s.members]}
+            for s in leftover
+        ], [c["name"] for c in existing if c["id"] not in stale] + [n for _, n, _ in named]) if name else [
+            ("Cluster", None) for _ in leftover]
+        n_style = len(named)
+        named += [(s, nm, summary) for s, (nm, summary) in zip(leftover, names)]
+
+        # 3. The model reviews the result: outliers out, near-duplicate clusters merged (§12.5).
+        edits: list[str] = []
+        if refine_on and named:
+            style_names = {r: [BY_KEY[k].name for k, _ in picks] for r, picks in zip(ids, calls)}
+            order = [list(s.members) for s, _, _ in named]
+            review = refine.refine(self.settings, [
+                {"name": nm, "members": [{"caption": ana.get(r, {}).get("caption"), "styles": style_names.get(r, [])}
+                                         for r in members[:refine.MAX_CAPTIONS]]}
+                for (_, nm, _), members in zip(named, order)])
+            edit = refine.apply([s for s, _, _ in named], [m[:refine.MAX_CAPTIONS] for m in order], review)
+            edits = edit.reasons
+            n_style -= sum(1 for i in edit.merged if i < n_style)
+            named = [t for t in named if t[0].members]
+        return ClusterPlan(ids=ids, named=named, stale=stale, by_style=n_style, weights=weights, edits=edits)
+
+    def _inputs(self, refs: list[str], emb: dict, ana: dict, structure, design_on: bool):
+        """Per reference with something to compare on: (ids, image vectors, caption vectors,
+        structure vectors, design features), each list in the same order."""
+        clip_version = get_clip(self.settings).version
+        ids, images, texts, structures, feats = [], [], [], [], []
+        for r in refs:
+            e = emb.get(r)
+            if e is None:
+                continue
+            current = e.get("model_version") == clip_version  # another model's vectors can't be compared
+            img = _parse_vec(e.get("image_embedding")) if current else None
+            txt = _parse_vec(e.get("text_embedding")) if current else None
+            a = ana.get(r) or {}
+            obs = a.get("observed") or {}
+            f = design_features(obs.get("measured"), a.get("palette"), obs.get("layout_metrics")) if design_on else None
+            has_design = f is not None and (bool(f.palette) or f.layout is not None)
+            if img is None and txt is None and _fallback(a) and not has_design:
+                continue  # nothing to compare on (no CLIP, only fallback tags, nothing measured)
+            ids.append(r)
+            images.append(img)
+            # Fallback analyses (no model) carry generic tags: those would group references by the
+            # gap in their data, so they are compared on the picture (and what code measured) alone.
+            texts.append(None if _fallback(a) else txt)
+            ok = structure is not None and e.get("structure_version") == structure.version
+            structures.append(_parse_vec(e.get("structure_embedding")) if ok else None)
+            feats.append(f)
+        return ids, images, texts, structures, feats
+
+    def _user_pair_rows(self, user_id: str, board_id: str, structure, design_on: bool) -> list:
+        """Labelled pairs (cluster.pair_rows) from the user's decisions on their other boards, so the
+        blend is fitted per user once they have enough, not per board. Each board's decided
+        references are compared among themselves (stored values only, nothing re-embedded)."""
+        decided = self.db.select("clusters", {
+            "user_id": f"eq.{user_id}", "board_id": f"neq.{board_id}",
+            "select": "board_id,status,source,cluster_members(reference_id)"})
+        by_board: dict[str, list[dict]] = {}
+        for c in decided:
+            if c["status"] in ("accepted", "rejected") or c["source"] == "user":
+                by_board.setdefault(c["board_id"], []).append(c)
+        rows: list = []
+        for b, clusters in list(by_board.items())[:LEARN_BOARDS]:
+            pos = [{m["reference_id"] for m in c["cluster_members"]} for c in clusters
+                   if c["status"] == "accepted" or c["source"] == "user"]
+            neg = [{m["reference_id"] for m in c["cluster_members"]} for c in clusters if c["status"] == "rejected"]
+            refs = list(dict.fromkeys(r for g in pos + neg for r in g))[:LEARN_REFS]
+            if len(refs) < 3:
+                continue
+            columns = "reference_id,model_version,image_embedding,text_embedding" + (
+                ",structure_embedding,structure_version" if structure is not None else "")
+            emb = {e["reference_id"]: e for e in self.db.select("embeddings", {
+                "reference_id": in_list(refs), "user_id": f"eq.{user_id}", "select": columns})}
+            ana = {a["reference_id"]: a for a in self.db.select("analyses", {
+                "reference_id": in_list(refs), "user_id": f"eq.{user_id}",
+                "select": "reference_id,tags,mood,components,palette,observed,model_version"})}
+            ids, images, texts, structures, feats = self._inputs(refs, emb, ana, structure, design_on)
+            labels = pair_labels(ids, pos, neg)
+            if len(ids) < 3 or not labels:
+                continue
+            sim_tags = [[] if _fallback(ana.get(r)) else (ana[r].get("tags") or []) + (ana[r].get("mood") or [])
+                        + (ana[r].get("components") or []) for r in ids]
+            parts = part_similarities(images, texts, sim_tags, feats if design_on else None,
+                                      structures if structure is not None else None)
+            rows += pair_rows(parts, labels)
+        return rows
+
+    def _refresh(self, user_id: str, ids: list[str], emb: dict, ana: dict, structure, layout_on: bool) -> None:
+        """Brings stored values up to date before clustering, in place and in the database: vectors
+        from another CLIP model (CLIP_MODEL changed) or none (CLIP was off) are embedded again, missing
+        structure vectors added, and layout metrics measured for references analysed before they
+        existed. At most REFRESH_MAX references per run."""
+        clip = get_clip(self.settings)
+        need = []
+        for r in ids:
+            e, a = emb[r], ana.get(r) or {}
+            stale_clip = clip.version != "none" and e.get("model_version") != clip.version
+            no_structure = structure is not None and e.get("structure_version") != structure.version
+            no_layout = layout_on and bool(a) and not (a.get("observed") or {}).get("layout_metrics")
+            if stale_clip or no_structure or no_layout:
+                need.append((r, stale_clip, no_structure, no_layout))
+        if not need:
+            return
+        refs = {x["id"]: x for x in self.db.select("references", {
+            "id": in_list([r for r, *_ in need[:REFRESH_MAX]]), "user_id": f"eq.{user_id}",
+            "select": "id,file_path,thumbnail_path"})}
+        done = 0
+        for r, stale_clip, no_structure, no_layout in need[:REFRESH_MAX]:
+            ref = refs.get(r)
+            path = ref and (owned_path(ref.get("thumbnail_path"), user_id) or owned_path(ref.get("file_path"), user_id))
+            image = None
+            if path:
+                try:
+                    image = _open(self.db.download(path))
+                except Exception as err:  # noqa: BLE001 - this reference is compared on what it has
+                    log.warning("image of %s not read for re-embedding: %s", r, str(err)[:200])
+            a = ana.get(r) or {}
+            values: dict = {}
+            if stale_clip:
+                text = _embed_text(a) if not _fallback(a) else ""
+                values.update({"model_version": clip.version,
+                               "image_embedding": _vec(clip.image(image)) if image is not None else None,
+                               "text_embedding": _vec(clip.text(text)) if text else None})
+            if no_structure and image is not None:
+                values.update({"structure_embedding": _vec(structure.image(image)), "structure_version": structure.version})
+            if values:
+                self.db.update("embeddings", {"reference_id": f"eq.{r}"}, values)
+                emb[r].update(values)
+            if no_layout and image is not None:
+                obs = dict(a.get("observed") or {})
+                canvas = ((obs.get("measured") or {}).get("colors") or {}).get("canvas")
+                if (layout := _layout(image, canvas)) is not None:
+                    obs["layout_metrics"] = layout
+                    self.db.update("analyses", {"reference_id": f"eq.{r}"}, {"observed": obs})
+                    a["observed"] = obs
+            done += 1
+        log.info("refreshed %d references before clustering (%d waiting)", done, max(0, len(need) - REFRESH_MAX))
 
     def _style_calls(self, ids: list[str], images: list, texts: list, ana: dict) -> list[list[tuple[str, float]]]:
         """Each reference's confident design styles (styles.py), best first, as (key, score)."""
         global _style_matrix
         clip = get_clip(self.settings)
         if _style_matrix is None or _style_matrix[0] != clip.version:
-            _style_matrix = (clip.version, style_text_matrix(clip.text))
+            # NoClip: no vectors to score against the style prompts, so the words decide alone.
+            _style_matrix = (clip.version, style_text_matrix(clip.text) if clip.version != "none"
+                             else np.zeros((len(BY_KEY), 1)))
         words, picked = [], []
         for r in ids:
             a = ana.get(r)
@@ -457,6 +689,15 @@ class Worker:
                 self.db.update("analyses", {"reference_id": f"eq.{r}"}, {"inferred": {**inferred, "styles": styles}})
 
 
+def _fresh(params: dict, salt: str):
+    """Regenerate: skip stored model answers (cache.fresh), as design.md's Regenerate does."""
+    import contextlib
+
+    from . import cache
+
+    return cache.fresh(f"design:{salt}:{params.get('nonce', '')}") if params.get("fresh") else contextlib.nullcontext()
+
+
 def _open(raw: bytes) -> Image.Image | None:
     try:
         img = Image.open(io.BytesIO(raw))
@@ -475,8 +716,25 @@ def _clean(values: list[str]) -> list[str]:
     return list(dict.fromkeys(v.strip().lower() for v in values if v and v.strip()))[:15]
 
 
-def _vec(v: np.ndarray) -> str:
-    return "[" + ",".join(f"{x:.6f}" for x in v.tolist()) + "]"
+def _embed_text(analysis: dict) -> str:
+    """What the caption embedding is made of: caption, tags and mood."""
+    return " ".join(filter(None, [analysis.get("caption"), ", ".join(analysis.get("tags") or []),
+                                  ", ".join(analysis.get("mood") or [])]))
+
+
+def _layout(image: Image.Image | None, canvas: str | None) -> dict | None:
+    """features.layout_metrics, or None when there's no picture or it can't be read."""
+    if image is None:
+        return None
+    try:
+        return layout_metrics(image, canvas)
+    except Exception as err:  # noqa: BLE001 - layout is one optional clustering signal
+        log.warning("layout metrics failed: %s", str(err)[:200])
+        return None
+
+
+def _vec(v: np.ndarray | None) -> str | None:
+    return None if v is None else "[" + ",".join(f"{x:.6f}" for x in v.tolist()) + "]"
 
 
 def _parse_vec(v) -> np.ndarray | None:

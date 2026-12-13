@@ -31,6 +31,8 @@ const MENU = {
   visible: 'shot-visible',
   region: 'shot-region',
   fullpage: 'shot-fullpage',
+  colors: 'tool-colors',
+  font: 'tool-font',
 } as const;
 
 const X_PATTERNS = ['https://x.com/*', 'https://twitter.com/*', 'https://mobile.x.com/*'];
@@ -59,6 +61,8 @@ export default defineBackground(() => {
       add({ id: MENU.visible, title: 'Screenshot visible area', contexts: ['page'] });
       add({ id: MENU.region, title: 'Screenshot a region…', contexts: ['page', 'image'] });
       add({ id: MENU.fullpage, title: 'Screenshot full page', contexts: ['page'] });
+      add({ id: MENU.colors, title: 'Colors in this image', contexts: ['image'] });
+      add({ id: MENU.font, title: 'Find the font in this image', contexts: ['image'] });
     });
     browser.alarms.create('retry-queue', { periodInMinutes: 1 });
   });
@@ -90,6 +94,10 @@ export default defineBackground(() => {
           return saveScreenshot(tab, 'region');
         case MENU.fullpage:
           return saveScreenshot(tab, 'fullpage');
+        case MENU.colors:
+          return runTool(tab, 'color', info.srcUrl!);
+        case MENU.font:
+          return runTool(tab, 'font', info.srcUrl!);
       }
       return Promise.resolve();
     };
@@ -267,6 +275,23 @@ async function saveScreenshot(tab: Tab, mode: ScreenshotMode, note?: string) {
     },
   };
   await finish(tab, await deliver(payload, file), 'Screenshot saved');
+}
+
+/**
+ * Colors / Find font: the desktop app's Color or Font tool on the right-clicked image, shown in a
+ * panel on the page. Needs the desktop app (the tools run there), whatever the capture target is.
+ */
+async function runTool(tab: Tab, tool: 'color' | 'font', srcUrl: string) {
+  const panel = (state: Extract<ContentRequest, { kind: 'toolPanel' }>['state']) =>
+    send(tab, { kind: 'toolPanel', tool, state, srcUrl });
+  await panel({ loading: true });
+  const file = await fetchImage(srcUrl, tab.url);
+  if (!file) return panel({ error: "Couldn't read this image (it may be protected by the site)." });
+  const outcome = await desktopClient.tool({ id: crypto.randomUUID(), tool, file });
+  void updateBadge();
+  if (outcome.ok) return panel({ result: outcome.result });
+  const why = outcome.state ? describeState(outcome.state) : outcome.error;
+  return panel({ error: `The Colors and Find font tools run in the JustCreate desktop app. ${why}` });
 }
 
 function fullPage(tab: Tab) {

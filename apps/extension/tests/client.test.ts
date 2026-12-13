@@ -159,3 +159,39 @@ describe('stateFromError', () => {
     expect(stateFromError(undefined)).toMatchObject({ state: 'unreachable' });
   });
 });
+
+describe('tools', () => {
+  const request = (bytes: Uint8Array<ArrayBuffer>, tool: 'color' | 'font' = 'color') => ({
+    id: `tool-${++n}`,
+    tool,
+    file: new Blob([bytes]),
+  });
+
+  it('runs a tool and returns its result', async () => {
+    const { host, client } = setup();
+    const out = await client.tool({ ...request(randomBytes(300), 'font'), region: [0, 0, 10, 10] });
+    expect(out).toEqual({ ok: true, result: { tool: 'font', bytes: 300 } });
+    expect(host.toolRequests).toEqual([{ tool: 'font', bytes: 300, region: [0, 0, 10, 10] }]);
+  });
+
+  it('sends a large image in chunks', async () => {
+    const { host, client } = setup();
+    const out = await client.tool(request(randomBytes(CHUNK_BYTES * 2 + 5)));
+    expect(out).toEqual({ ok: true, result: { tool: 'color', bytes: CHUNK_BYTES * 2 + 5 } });
+    expect(host.sent.filter((m) => m.type === 'chunk')).toHaveLength(3);
+  });
+
+  it('passes on the app’s error, and asks for an update on an older host', async () => {
+    const { host, client } = setup();
+    host.toolError = 'not an image';
+    expect(await client.tool(request(randomBytes(10)))).toEqual({ ok: false, error: 'not an image' });
+    host.oldHost = true;
+    expect(await client.tool(request(randomBytes(10)))).toMatchObject({ ok: false, error: expect.stringContaining('Update') });
+  });
+
+  it('says when the app is not there', async () => {
+    const { host, client } = setup();
+    host.installed = false;
+    expect(await client.tool(request(randomBytes(10)))).toMatchObject({ ok: false, state: { state: 'not_installed' } });
+  });
+});

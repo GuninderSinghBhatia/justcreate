@@ -319,3 +319,61 @@ def test_sync_refuses_a_request_without_this_runs_token(app_server):
         headers = {"x-justcreate-sync": token} if token else {}
         assert httpx.post(f"http://127.0.0.1:{port}/sync", content=body, headers=headers,
                           trust_env=False).status_code == 403
+
+
+# ---------- tools (Colors / Find font from the extension) ----------
+
+def tool_message(**extra):
+    return {"type": "tool", "id": "t1", "tool": "color", "image": {"data": "aGk="}, **extra}
+
+
+def test_a_tool_request_is_forwarded_and_its_result_returned():
+    seen = []
+    host = nh.Host(Recorder(), tool=lambda m: seen.append(m) or {"type": "tool_result", "id": m["id"], "result": {"ok": 1}})
+    assert host.handle(tool_message(region=[0, 0, 10, 10])) == {"type": "tool_result", "id": "t1", "result": {"ok": 1}}
+    assert seen[0]["region"] == [0, 0, 10, 10]
+
+
+def test_a_tool_image_can_come_in_chunks():
+    data = bytes(range(256)) * 3000
+    seen = []
+    host = nh.Host(Recorder(), tool=lambda m: seen.append(m) or {"type": "tool_result", "id": "t1", "result": {}})
+    b64 = base64.b64encode(data).decode()
+    step = nh.CHUNK_B64
+    parts = [b64[i:i + step] for i in range(0, len(b64), step)]
+    for i, part in enumerate(parts):
+        assert host.handle({"type": "chunk", "id": "t1", "index": i, "count": len(parts), "data": part}) is None
+    header = {"chunks": len(parts), "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    assert host.handle(tool_message(image=header))["result"] == {}
+    assert base64.b64decode(seen[0]["image"]["data"]) == data
+
+
+def test_bad_tool_requests_get_an_error_not_a_crash():
+    host = nh.Host(Recorder(), tool=lambda m: 1 / 0)
+    assert host.handle(tool_message(tool="rm"))["error"] == "unknown tool"
+    assert "bytes" in host.handle(tool_message(image={"url": "https://x"}))["error"]
+    assert host.handle(tool_message())["type"] == "tool_result" and "error" in host.handle(tool_message())
+
+
+def test_forward_tool_posts_to_the_tool_route(tmp_path):
+    write_info(tmp_path)
+    seen = {}
+
+    def handler(request: httpx.Request):
+        seen["url"], seen["token"] = str(request.url), request.headers["x-justcreate-sync"]
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"tool": "font", "lines": []})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        out = nh.forward_tool(tool_message(tool="font", region=[1, 2, 3, 4]), home=tmp_path, client=client)
+    assert seen["url"] == "http://127.0.0.1:4321/tools/font" and seen["token"] == "tok"
+    assert seen["body"] == {"image": "aGk=", "region": [1, 2, 3, 4]}
+    assert out == {"type": "tool_result", "id": "t1", "result": {"tool": "font", "lines": []}}
+
+
+def test_forward_tool_explains_what_went_wrong(tmp_path):
+    assert "isn't running" in nh.forward_tool(tool_message(), home=tmp_path)["error"]
+    write_info(tmp_path)
+    for response, words in ((httpx.Response(404), "Update"), (httpx.Response(400, json={"error": "not an image"}), "not an image")):
+        with httpx.Client(transport=httpx.MockTransport(lambda r, resp=response: resp)) as client:
+            assert words in nh.forward_tool(tool_message(), home=tmp_path, client=client)["error"]

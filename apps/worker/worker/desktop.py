@@ -41,7 +41,7 @@ log = logging.getLogger("worker.desktop")
 def create_app(settings, token: str, home: Path):
     from fastapi import FastAPI
 
-    from . import crash, metrics, ui
+    from . import crash, metrics, tools_api, ui
     from .config import load_settings
     from .queue import open_queue
     from .store import LocalStore
@@ -66,7 +66,8 @@ def create_app(settings, token: str, home: Path):
     # Every model call's token counts land in the daily `usage` table.
     metrics.add_sink(lambda r: store.record_usage(r.provider, r.model, r.task, r.input_tokens, r.output_tokens))
     mount(app, SyncService(store, settings, queue=queue), token=token)
-    ui.mount(app, home=home, token=token, store=store, reload=reload)
+    sessions = ui.mount(app, home=home, token=token, store=store, reload=reload)
+    tools_api.mount(app, token=token, sessions=sessions)  # Color and Font tools: /tools/*, /ui/api/tools/*
     app.state.store = store
     return app
 

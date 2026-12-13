@@ -11,6 +11,10 @@ The app not running is a normal state, not an error: every capture is then acked
 extension keeps it in its offline queue and sends it again later. Resending is always safe because
 the sync service dedupes by SHA-256.
 
+Tools: {"type": "tool", "id", "tool": "color" | "font", "image": {...}, "region"?} (the extension's
+"Colors" / "Find font" menu items) goes to the app's POST /tools/<tool> (worker/tools_api.py) the
+same way, chunks and all; the answer is {"type": "tool_result", "id", "result"} or {..., "error"}.
+
 Only our extension may talk to it: the browser checks the manifest's allowed_origins, and the host
 checks the caller's origin (its first argument) again against the same list.
 """
@@ -46,6 +50,8 @@ DEFAULT_MAX_IMAGE = 50_000_000  # SYNC_MAX_IMAGE_MB default; the app checks its 
 APP_DOWN_RETRY = 30  # seconds: the app is closed or not answering
 LOST_CHUNKS_RETRY = 5  # seconds: the capture arrived without all its chunks (host restarted)
 SYNC_TIMEOUT = httpx.Timeout(60.0, connect=2.0)
+TOOL_TIMEOUT = httpx.Timeout(120.0, connect=2.0)  # OCR of a big screenshot on a slow CPU
+TOOLS = ("color", "font")
 APP_FILE = "app.json"
 _ID = re.compile(r"^[A-Za-z0-9._:-]{1,200}$")
 _SHA = re.compile(r"^[0-9a-f]{64}$")
@@ -144,6 +150,46 @@ def forward_to_app(message: dict, *, home: Path | None = None, client: httpx.Cli
     return ack
 
 
+def forward_tool(message: dict, *, home: Path | None = None, client: httpx.Client | None = None) -> dict:
+    """POST one tool request to the running app; its tool_result."""
+    request_id, name = message.get("id"), message.get("tool")
+    info = read_app_info(home)
+    if info is None:
+        return tool_error(request_id, "The JustCreate app isn't running. Open it, then try again.")
+    image = message.get("image") or {}
+    body: dict[str, Any] = {"image": image.get("data") if isinstance(image, dict) else None}
+    if isinstance(message.get("region"), list):
+        body["region"] = message["region"]
+    if isinstance(message.get("dom"), dict):
+        body["dom"] = message["dom"]
+    url = f"http://127.0.0.1:{info['port']}/tools/{name}"
+    data = json.dumps(body, separators=(",", ":")).encode("utf-8")
+    headers = {"content-type": "application/json", "x-justcreate-sync": info["token"]}
+    try:
+        if client is not None:
+            response = client.post(url, content=data, headers=headers)
+        else:
+            with httpx.Client(timeout=TOOL_TIMEOUT, trust_env=False) as one:
+                response = one.post(url, content=data, headers=headers)
+    except httpx.HTTPError as err:
+        log.info("app not reachable for a tool: %s", type(err).__name__)
+        return tool_error(request_id, "The JustCreate app isn't answering. Open it, then try again.")
+    try:
+        result = response.json()
+    except ValueError:
+        result = None
+    if response.status_code == 404:
+        return tool_error(request_id, "Update the JustCreate app to use this tool.")
+    if response.status_code != 200 or not isinstance(result, dict):
+        error = result.get("error") if isinstance(result, dict) else None
+        return tool_error(request_id, str(error or f"The app answered {response.status_code}.")[:300])
+    return {"type": "tool_result", "id": request_id, "result": result}
+
+
+def tool_error(request_id: Any, error: str) -> dict:
+    return {"type": "tool_result", "id": request_id, "error": error}
+
+
 def busy(capture_id: Any, error: str, retry_after: int) -> dict:
     return {"type": "ack", "id": capture_id, "status": "busy", "error": error, "retry_after": retry_after}
 
@@ -160,8 +206,9 @@ class Host:
 
     def __init__(self, forward: Callable[[dict], dict] = forward_to_app, *,
                  app_running: Callable[[], bool] = lambda: read_app_info() is not None,
-                 max_image: int = DEFAULT_MAX_IMAGE):
+                 max_image: int = DEFAULT_MAX_IMAGE, tool: Callable[[dict], dict] = forward_tool):
         self.forward = forward
+        self.forward_tool = tool
         self.app_running = app_running
         self.max_chunks = math.ceil(max_image / CHUNK_BYTES)
         self.max_image = max_image
@@ -180,6 +227,8 @@ class Host:
         capture_id = message.get("id") if isinstance(message.get("id"), str) else None
         if kind == "capture":
             return self.capture(message, capture_id)
+        if kind == "tool":
+            return self.tool(message, capture_id)
         return rejected(capture_id, f"unknown message type {str(kind)[:40]!r}")
 
     def hello(self, message: dict) -> dict:
@@ -223,6 +272,23 @@ class Host:
         except Exception:  # noqa: BLE001 - never let one capture end the connection
             log.exception("capture %s: forwarding failed", capture_id)
             return busy(capture_id, "host_error", APP_DOWN_RETRY)
+
+    def tool(self, message: dict, request_id: str | None) -> dict:
+        if message.get("tool") not in TOOLS:
+            return tool_error(request_id, "unknown tool")
+        image = message.get("image")
+        if isinstance(image, dict) and "chunks" in image:
+            joined = self._join(image, request_id)
+            if isinstance(joined, dict):  # an ack: chunks missing or wrong
+                return tool_error(request_id, joined.get("error") or "image chunks missing")
+            message = {**message, "image": {"data": joined}}
+        if not (isinstance(message.get("image"), dict) and isinstance(message["image"].get("data"), str)):
+            return tool_error(request_id, "send the image's bytes")
+        try:
+            return self.forward_tool(message)
+        except Exception:  # noqa: BLE001
+            log.exception("tool %s: forwarding failed", request_id)
+            return tool_error(request_id, "The JustCreate app couldn't run the tool.")
 
     def _join(self, image: dict, capture_id: str | None) -> str | dict:
         count, size, sha = image.get("chunks"), image.get("size"), image.get("sha256")

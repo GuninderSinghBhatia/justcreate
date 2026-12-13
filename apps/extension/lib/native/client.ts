@@ -2,10 +2,14 @@ import {
   captureMessages,
   checkHello,
   isAck,
+  isToolResult,
   PROTOCOL_VERSION,
+  toolMessages,
   type Ack,
   type DesktopCapture,
   type HelloReply,
+  type ToolRequest,
+  type ToolResultMessage,
 } from './protocol';
 
 /** The slice of `chrome.runtime.Port` this client uses (a fake one in tests). */
@@ -25,6 +29,12 @@ export type DesktopState =
 
 export type SendResult = { ok: true; ack: Ack } | { ok: false; state: Exclude<DesktopState, { state: 'connected' }> };
 
+export type ToolOutcome =
+  | { ok: true; result: Record<string, unknown> }
+  | { ok: false; error: string; state?: Exclude<DesktopState, { state: 'connected' }> };
+
+type Reply = Ack | ToolResultMessage;
+
 export interface ClientOptions {
   connect: () => NativePort;
   /** `chrome.runtime.lastError?.message`, read when the port disconnects. */
@@ -33,6 +43,8 @@ export interface ClientOptions {
   helloTimeoutMs?: number;
   /** From the last message of a capture to its ack (the app may be fetching an image URL). */
   ackTimeoutMs?: number;
+  /** From a tool request to its result (OCR of a big image on a slow CPU). */
+  toolTimeoutMs?: number;
   /** Close the port after this long with nothing to send, so the host process can exit. */
   idleMs?: number;
   onState?: (state: DesktopState) => void;
@@ -41,7 +53,7 @@ export interface ClientOptions {
 interface Connection {
   port: NativePort;
   appVersion?: string;
-  pending: Map<string, (ack: Ack | null) => void>;
+  pending: Map<string, (reply: Reply | null) => void>;
   closed: boolean;
 }
 
@@ -71,6 +83,13 @@ export class DesktopClient {
 
   send(capture: DesktopCapture): Promise<SendResult> {
     const run = this.lane.then(() => this.sendNow(capture));
+    this.lane = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Runs the desktop app's Color or Font tool on an image. Shares the lane with captures (chunks must not interleave). */
+  tool(request: ToolRequest): Promise<ToolOutcome> {
+    const run = this.lane.then(() => this.toolNow(request));
     this.lane = run.catch(() => undefined);
     return run;
   }
@@ -138,7 +157,7 @@ export class DesktopClient {
           resolve(conn);
           return;
         }
-        if (isAck(message)) conn.pending.get(message.id)?.(message);
+        if (isAck(message) || isToolResult(message)) conn.pending.get(message.id)?.(message);
       });
 
       try {
@@ -155,7 +174,9 @@ export class DesktopClient {
     const conn = await this.open();
     if (!('port' in conn)) return { ok: false, state: conn as Exclude<DesktopState, { state: 'connected' }> };
 
-    const ack = new Promise<Ack | null>((resolve) => conn.pending.set(capture.id, resolve));
+    const ack = new Promise<Ack | null>((resolve) =>
+      conn.pending.set(capture.id, (reply) => resolve(reply && isAck(reply) ? reply : null)),
+    );
     try {
       for await (const message of captureMessages(capture)) {
         if (conn.closed) break;
@@ -183,6 +204,38 @@ export class DesktopClient {
     if (result === null) return this.lost();
     this.armIdle();
     return { ok: true, ack: result };
+  }
+
+  private async toolNow(request: ToolRequest): Promise<ToolOutcome> {
+    clearTimeout(this.idleTimer);
+    const conn = await this.open();
+    if (!('port' in conn)) return { ok: false, error: 'not connected', state: conn as Exclude<DesktopState, { state: 'connected' }> };
+    const reply = new Promise<Reply | null>((resolve) => conn.pending.set(request.id, resolve));
+    try {
+      for await (const message of toolMessages(request)) {
+        if (conn.closed) break;
+        conn.port.postMessage(message);
+      }
+    } catch (err) {
+      conn.pending.delete(request.id);
+      if (conn.closed) return { ok: false, error: 'Connection lost' };
+      return { ok: false, error: `Couldn't read the image: ${String(err)}` };
+    }
+    const { toolTimeoutMs = 150_000 } = this.options;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<'timeout'>((resolve) => (timer = setTimeout(() => resolve('timeout'), toolTimeoutMs)));
+    const result = await Promise.race([reply, timeout]);
+    clearTimeout(timer);
+    conn.pending.delete(request.id);
+    if (result === 'timeout') {
+      this.shut(conn, { state: 'unreachable', reason: 'The desktop app stopped answering' }, true);
+      return { ok: false, error: 'The desktop app took too long to answer' };
+    }
+    if (result === null) return { ok: false, error: 'Connection lost' };
+    this.armIdle();
+    if (isAck(result)) return { ok: false, error: 'Update the JustCreate app to use this tool' }; // an older host
+    if (result.error !== undefined) return { ok: false, error: result.error };
+    return { ok: true, result: result.result };
   }
 
   private lost(): SendResult {

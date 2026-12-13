@@ -65,6 +65,10 @@ export class FakeHost {
   appVersion = '1.0.0';
   minExtensionVersion?: string;
   refuse?: 'update_extension' | 'update_app';
+  /** A host from before tool messages: answers them with a rejected ack. */
+  oldHost = false;
+  toolError?: string;
+  toolRequests: { tool: string; bytes: number; region?: number[] }[] = [];
 
   lastError: string | undefined;
   sent: any[] = [];
@@ -114,6 +118,18 @@ export class FakeHost {
       case 'capture':
         if (this.ignoreCaptures) return;
         return port.deliver(this.capture(message));
+      case 'tool': {
+        if (this.oldHost) return port.deliver({ type: 'ack', id: message.id, status: 'rejected', error: "unknown message type 'tool'" });
+        let bytes = 0;
+        if (message.image.chunks !== undefined) {
+          const parts = this.chunks.get(message.id) ?? [];
+          this.chunks.delete(message.id);
+          bytes = Buffer.from(parts.join(''), 'base64').length;
+        } else bytes = Buffer.from(message.image.data, 'base64').length;
+        this.toolRequests.push({ tool: message.tool, bytes, region: message.region });
+        if (this.toolError) return port.deliver({ type: 'tool_result', id: message.id, error: this.toolError });
+        return port.deliver({ type: 'tool_result', id: message.id, result: { tool: message.tool, bytes } });
+      }
     }
   }
 

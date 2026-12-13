@@ -49,7 +49,14 @@ export type ContentRequest =
   | { kind: 'fullpage:hideFixed' }
   | { kind: 'fullpage:end' }
   /** Exact colours, fonts and shape of the page (lib/measure); `rect` for a region. */
-  | { kind: 'measure'; scope: 'viewport' | 'region' | 'page'; rect?: Rect };
+  | { kind: 'measure'; scope: 'viewport' | 'region' | 'page'; rect?: Rect }
+  /** The Colors / Find font panel: loading, then the desktop app's result or an error (lib/toolpanel). */
+  | {
+      kind: 'toolPanel';
+      tool: 'color' | 'font';
+      state: { loading: true } | { error: string } | { result: Record<string, unknown> };
+      srcUrl?: string;
+    };
 
 export type ScreenshotMode = 'visible' | 'region' | 'fullpage';
 

@@ -173,7 +173,7 @@ def mount(app: Any, *, home: Path, token: str, store=None, reload: Callable[[], 
     @app.get("/ui/{name}")
     def static(name: str, request: Request):
         local_only(request)
-        if name not in ("app.js", "style.css"):
+        if name not in ("app.js", "tools.js", "style.css"):
             raise HTTPException(404)
         return FileResponse(STATIC / name, headers=HEADERS)
 

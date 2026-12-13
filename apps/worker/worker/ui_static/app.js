@@ -243,7 +243,7 @@ function show(tab) {
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".panel").forEach((p) => (p.hidden = p.id !== tab));
   clearInterval(followTimer);
-  const load = { settings: loadState, metrics: loadMetrics, logs: loadLogs }[tab];
+  const load = { tools: JCTools.load, settings: loadState, metrics: loadMetrics, logs: loadLogs }[tab];
   load().catch((err) => flash(err.message, true));
   if (tab === "metrics") followTimer = setInterval(() => loadMetrics().catch(() => {}), 5000);
   if (tab === "logs") followTimer = setInterval(() => { if ($("#log-form").follow.checked) loadLogs().catch(() => {}); }, 3000);

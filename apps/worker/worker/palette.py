@@ -194,10 +194,11 @@ class ImageColors(BaseModel):
     confidence: float = Field(description="0–1: how much the roles can be trusted")
 
 
-def measure_colors_image(image: Image.Image, text_boxes: list[tuple[int, int, int, int]] | None = None) -> ImageColors:
+def measure_colors_image(image: Image.Image, text_boxes: list[tuple[int, int, int, int]] | None = None,
+                         k: int = K_MAX) -> ImageColors:
     """Palette + roles for an image with no DOM. `text_boxes` (x0, y0, x1, y1 in the image's own
-    pixels, e.g. from OCR) make the ink role far more reliable."""
-    clusters = _clusters_of(image)
+    pixels, e.g. from OCR) make the ink role far more reliable. `k`: most clusters (palette size)."""
+    clusters = _clusters_of(image, k)
     roles: dict[str, str] = {}
     conf = 0.0
     if not clusters:

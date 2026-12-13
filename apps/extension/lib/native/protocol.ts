@@ -194,3 +194,55 @@ export async function* captureMessages(
 function httpOnly(url?: string) {
   return url && /^https?:\/\//i.test(url) ? url : undefined;
 }
+
+// ---------- tools (Colors / Find font) ----------
+//
+// 4. A tool request runs the desktop app's Color or Font tool on one image (worker/tools.py):
+//      {"type": "tool", "id", "tool": "color" | "font", "image": <ImageField, bytes only>, "region"?: [x0, y0, x1, y1]}
+//    Large images go as chunks first, exactly like a capture. The host answers
+//      {"type": "tool_result", "id", "result": {...}}  or  {"type": "tool_result", "id", "error": "<for people>"}
+//    An older host answers {"type": "ack", "status": "rejected", "error": "unknown message type 'tool'"}.
+
+export type ToolName = 'color' | 'font';
+
+export interface ToolRequest {
+  id: string;
+  tool: ToolName;
+  file: Blob;
+  region?: [number, number, number, number];
+}
+
+export interface ToolMessage {
+  type: 'tool';
+  id: string;
+  tool: ToolName;
+  image: ImageField;
+  region?: [number, number, number, number];
+}
+
+export type ToolResultMessage =
+  | { type: 'tool_result'; id: string; result: Record<string, unknown>; error?: undefined }
+  | { type: 'tool_result'; id: string; error: string; result?: undefined };
+
+export function isToolResult(message: unknown): message is ToolResultMessage {
+  const m = message as Partial<ToolResultMessage> | null;
+  return Boolean(m && m.type === 'tool_result' && typeof m.id === 'string');
+}
+
+/** The messages that carry one tool request: chunks (if any) then the request. */
+export async function* toolMessages(request: ToolRequest, chunkBytes = CHUNK_BYTES): AsyncGenerator<ChunkMessage | ToolMessage> {
+  if (chunkBytes % 3) throw new Error('chunkBytes must be a multiple of 3');
+  const { file } = request;
+  let image: ImageField;
+  if (file.size > chunkBytes) {
+    const count = Math.ceil(file.size / chunkBytes);
+    for (let index = 0; index < count; index++) {
+      const part = new Uint8Array(await file.slice(index * chunkBytes, (index + 1) * chunkBytes).arrayBuffer());
+      yield { type: 'chunk', id: request.id, index, count, data: toBase64(part) };
+    }
+    image = { chunks: count, size: file.size, sha256: await sha256Hex(file) };
+  } else {
+    image = { data: toBase64(new Uint8Array(await file.arrayBuffer())) };
+  }
+  yield { type: 'tool', id: request.id, tool: request.tool, image, region: request.region };
+}

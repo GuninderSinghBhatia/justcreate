@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 import threading
 from dataclasses import dataclass
@@ -348,7 +349,7 @@ def _score(distance: float) -> float:
     return math.exp(-distance ** 2)
 
 
-def guess(lines: list[tuple[LineFeatures, str]], refs: _Refs | None = None) -> FontGuess | None:
+def guess(lines: list[tuple[LineFeatures, str]], refs: _Refs | None = None, candidates: int = 3) -> FontGuess | None:
     """One guess for several lines set in (we assume) the same font: scores summed per family,
     each line weighted by how clean it measured."""
     refs = refs or references()
@@ -380,7 +381,9 @@ def guess(lines: list[tuple[LineFeatures, str]], refs: _Refs | None = None) -> F
     # Caps lines measure cap height (≈ 1.4 × x-height for most fonts).
     # x-height in em of the 3 look-alikes, weighted by likeness: one wrong family can't skew the size.
     top3 = ranked[:3]
-    em = sum(refs.x_height_em[fam] * s for fam, s in top3) / sum(s for _, s in top3)
+    top_sum = sum(s for _, s in top3)
+    em = (sum(refs.x_height_em[fam] * s for fam, s in top3) / top_sum if top_sum > 0
+          else float(np.mean([refs.x_height_em[fam] for fam, _ in top3])))
     size = x_h / (em * (1.4 if case == "upper" else 1.0))
     weight = max(weight_votes, key=weight_votes.get)
     fit = ranked[0][1] / total_q  # mean likeness of the best family, 0–1
@@ -389,7 +392,7 @@ def guess(lines: list[tuple[LineFeatures, str]], refs: _Refs | None = None) -> F
     sample = " / ".join(t for _, t in lines)[:60]
     return FontGuess(
         category=category, category_confidence=round(cat_conf, 2),
-        similar_to=[SimilarFont(family=refs.families[fam], score=round(s / total_q, 2)) for fam, s in ranked[:3]],
+        similar_to=[SimilarFont(family=refs.families[fam], score=round(s / total_q, 2)) for fam, s in ranked[:candidates]],
         size=int(round(size)), weight=int(weight), confidence=round(confidence, 2), sample=sample)
 
 
@@ -442,55 +445,135 @@ def _clean_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def measure_fonts_image(image: Image.Image, lines: list[TextLine] | None = None) -> ImageFonts:
-    """Fonts per role for an image. Roles come from size: body = the size most of the text is set in,
-    display = the largest text if clearly bigger (≥ 1.8×), heading = text between; mono = lines that
-    read as fixed-width."""
+@dataclass
+class MeasuredLine:
+    """One text line as the Font Tool sees it."""
+    text: str
+    box: tuple[int, int, int, int]
+    features: LineFeatures
+    crop: np.ndarray  # H×W×3 uint8
+    role: str  # display | heading | body | label | mono
+    size: float  # x-height in px (cap height / 1.4 for caps), what roles are ranked by
+
+
+def measure_lines(image: Image.Image, lines: list[TextLine] | None = None,
+                  refs: _Refs | None = None) -> list[MeasuredLine]:
+    """Every readable text line with its measurements and role. Roles come from size: body = the size
+    most of the text is set in, display = the largest text if clearly bigger (≥ 1.8×), heading =
+    text between, label = smaller than body (captions, nav); mono = lines that read as fixed-width."""
     rgb = np.asarray(to_rgb(image), dtype=np.uint8)
     lines = read_text(image) if lines is None else lines
-    measured: list[tuple[LineFeatures, str]] = []
+    refs = refs or references()
+    measured: list[tuple[TextLine, LineFeatures, str, np.ndarray]] = []
     for line in sorted(lines, key=lambda l: -(l.box[3] - l.box[1]))[:MAX_LINES * 2]:
         text = _clean_text(line.text)
         if line.score < 0.6 or len(text) < MIN_CHARS:
             continue
         x0, y0, x1, y1 = line.box
-        f = line_features(rgb[max(0, y0):y1, max(0, x0):x1], text)
+        crop = rgb[max(0, y0):y1, max(0, x0):x1]
+        f = line_features(crop, text)
         if f is not None:
-            measured.append((f, text))
+            measured.append((line, f, text, crop))
         if len(measured) >= MAX_LINES:
             break
     if not measured:
-        return ImageFonts(fonts={}, lines=0, confidence=0.0)
+        return []
 
-    refs = references()
-    mono_lines, other = [], []
-    for item in measured:
-        g = guess([item], refs)
-        pitch_err = item[0].values[FEATURES.index("mono")]
+    out: list[MeasuredLine] = []
+    other = []
+    for line, f, text, crop in measured:
+        g = guess([(f, text)], refs)
+        pitch_err = f.values[FEATURES.index("mono")]
         # Short words ("Sign in", a logo) fall near any grid by chance: mono needs a long line on the grid.
         is_mono = (g and g.category == "mono" and g.category_confidence >= 0.6
-                   and len(item[1]) >= MONO_MIN_CHARS and pitch_err < MONO_MAX_ERROR)
-        (mono_lines if is_mono else other).append(item)
-
-    roles: dict[str, list[tuple[LineFeatures, str]]] = {}
+                   and len(text) >= MONO_MIN_CHARS and pitch_err < MONO_MAX_ERROR)
+        size = f.x_height * (1 / 1.4 if f.case == "upper" else 1)
+        if is_mono:
+            out.append(MeasuredLine(text, line.box, f, crop, "mono", size))
+        else:
+            other.append((line, f, text, crop, size))
     if other:
-        sizes = np.array([f.x_height * (1 / 1.4 if f.case == "upper" else 1) for f, _ in other])
-        weights = np.array([len(t) * f.quality for f, t in other])
+        sizes = np.array([o[4] for o in other])
+        weights = np.array([len(o[2]) * o[1].quality for o in other])
         body = _weighted_median(sizes, weights)
         largest = sizes.max()
-        for (f, t), s in zip(other, sizes):
+        for line, f, text, crop, s in other:
             if s <= body * 1.15:
-                role = "body" if s >= body * 0.85 else None  # smaller text (captions) isn't a role here
+                role = "body" if s >= body * 0.85 else "label"
             elif largest >= body * 1.8 and s >= largest * 0.85:
                 role = "display"
             else:
                 role = "heading"
-            if role:
-                roles.setdefault(role, []).append((f, t))
-    if mono_lines:
-        roles["mono"] = mono_lines
+            out.append(MeasuredLine(text, line.box, f, crop, role, s))
+    return out
 
-    fonts = {role: g for role, items in roles.items() if (g := guess(items, refs))}
+
+# Stage B (font_match.py: render the read text in each candidate and compare) on by default when font
+# files are there; FONT_STAGE_B=0 turns it off.
+STAGE_B_CANDIDATES = 8
+CATEGORY_VOTE = float(os.environ.get("FONT_CATEGORY_VOTE", "0.6"))  # Stage B overrules an unsure classifier above this
+STAGE_B_LINES = 4  # lines per role Stage B renders (the cleanest, mid-length ones)
+
+
+def stage_b_enabled() -> bool:
+    from . import font_match
+
+    return os.environ.get("FONT_STAGE_B", "1") != "0" and font_match.available()
+
+
+def guess_with_crops(items: list[MeasuredLine], refs: _Refs | None = None, stage_b: bool | None = None) -> FontGuess | None:
+    """guess() for lines set in one font, re-ranked by Stage B when it can run."""
+    refs = refs or references()
+    g = guess([(m.features, m.text) for m in items], refs, candidates=STAGE_B_CANDIDATES)
+    if g is None:
+        return None
+    if stage_b if stage_b is not None else stage_b_enabled():
+        from . import font_match
+
+        from .font_match import MAX_TEXT, MIN_TEXT
+
+        fit = [m for m in items if MIN_TEXT <= len(m.text) <= MAX_TEXT] or items
+        best = sorted(fit, key=lambda m: -m.features.quality * min(len(m.text), 30))[:STAGE_B_LINES]
+        ranked = font_match.rerank([(s.family, s.score) for s in g.similar_to],
+                                   [(m.crop, m.text, m.features.quality) for m in best], weight=g.weight, top=5)
+        if ranked:
+            update: dict = {"similar_to": [SimilarFont(family=f, score=s) for f, s in ranked[:3]]}
+            category, share = _category_vote(ranked, refs)
+            if category and category != g.category and share >= CATEGORY_VOTE and g.category_confidence < 0.6:
+                update.update(category=category, category_confidence=round(share * 0.8, 2))
+            return g.model_copy(update=update)
+    return g.model_copy(update={"similar_to": g.similar_to[:3]})
+
+
+def _category_vote(ranked: list[tuple[str, float]], refs: _Refs) -> tuple[str | None, float]:
+    """The category most of Stage B's best families share, and its share of their score."""
+    from .font_match import category_of
+
+    cat_of = dict(zip(refs.families, refs.categories))
+    votes: dict[str, float] = {}
+    for family, score in ranked[:5]:
+        c = cat_of.get(family) or category_of(family)
+        if c:
+            votes[c] = votes.get(c, 0.0) + score
+    if not votes:
+        return None, 0.0
+    best = max(votes, key=votes.get)
+    return best, votes[best] / sum(votes.values())
+
+
+def measure_fonts_image(image: Image.Image, lines: list[TextLine] | None = None,
+                        stage_b: bool | None = None) -> ImageFonts:
+    """Fonts per role for an image: display, heading, body, mono (labels are left out here)."""
+    refs = references()
+    measured = measure_lines(image, lines, refs)
+    if not measured:
+        return ImageFonts(fonts={}, lines=0, confidence=0.0)
+    roles: dict[str, list[MeasuredLine]] = {}
+    for m in measured:
+        if m.role != "label":
+            roles.setdefault(m.role, []).append(m)
+    fonts = {role: g for role in ("display", "heading", "body", "mono")
+             if role in roles and (g := guess_with_crops(roles[role], refs, stage_b))}
     conf = float(np.mean([g.confidence for g in fonts.values()])) if fonts else 0.0
     return ImageFonts(fonts=fonts, lines=len(measured), confidence=round(conf, 2))
 

@@ -5,6 +5,7 @@ import { detectYouTube, isYouTube } from '../lib/adapters/youtube';
 import { installHoverButton } from '../lib/hover';
 import { measurePage } from '../lib/measure/dom';
 import { selectRegion, toast } from '../lib/overlay';
+import { showToolPanel } from '../lib/toolpanel';
 import { watchSettings } from '../lib/settings';
 
 export default defineContentScript({
@@ -62,15 +63,21 @@ export default defineContentScript({
           return fullPage.end();
         case 'measure':
           return measurePage({ scope: message.scope, rect: message.rect });
+        case 'toolPanel':
+          showToolPanel(message.tool, message.state, message.srcUrl ? findImage(message.srcUrl) : null);
+          return;
       }
     }
 
-    /** Alt text of the right-clicked image (or, failing that, of any image with that address). */
-    function imageAlt(srcUrl: string): string | null {
+    /** The right-clicked image (or, failing that, any image with that address). */
+    function findImage(srcUrl: string): HTMLImageElement | null {
       const matches = (img: HTMLImageElement) => img.currentSrc === srcUrl || img.src === srcUrl;
-      if (contextTarget instanceof HTMLImageElement && matches(contextTarget)) return contextTarget.alt || null;
-      const img = Array.from(document.images).find(matches);
-      return img?.alt || null;
+      if (contextTarget instanceof HTMLImageElement && matches(contextTarget)) return contextTarget;
+      return Array.from(document.images).find(matches) ?? null;
+    }
+
+    function imageAlt(srcUrl: string): string | null {
+      return findImage(srcUrl)?.alt || null;
     }
 
     async function detect(mode: 'auto' | 'tweet' | 'video'): Promise<Detection> {

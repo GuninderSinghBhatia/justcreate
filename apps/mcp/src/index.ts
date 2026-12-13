@@ -2,12 +2,19 @@
 /**
  * JustCreate MCP server (stdio). Gives coding agents read-only access to your boards:
  *   list_boards · get_design_spec · get_references
+ * and the desktop app's Color Tool and Font Tool on any local image:
+ *   get_colors · find_font
  *
  * Env: JUSTCREATE_TOKEN (Settings → Coding agents), JUSTCREATE_URL (default http://localhost:3100).
  * It only talks to the JustCreate web API with your token; it never sees database keys.
+ * The tools talk to the desktop app on this machine (127.0.0.1, the port and per-run token in
+ * <JUSTCREATE_HOME>/app.json, default ~/JustCreate); no token from Settings is needed for them.
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { extname, join } from "node:path";
 import { z } from "zod";
 
 const BASE = (process.env.JUSTCREATE_URL ?? "http://localhost:3100").replace(/\/$/, "");
@@ -168,6 +175,132 @@ server.registerTool(
         .join("\n"),
     );
     return text([head, ...rows].join("\n"));
+  }),
+);
+
+// ---------- Color Tool and Font Tool (the desktop app) ----------
+
+const IMAGE_TYPES = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+const MAX_IMAGE = 30 * 1024 * 1024;
+
+async function desktopTool<T>(tool: "color" | "font", body: Record<string, unknown>): Promise<T> {
+  const home = process.env.JUSTCREATE_HOME || join(homedir(), "JustCreate");
+  let info: { port?: number; token?: string };
+  try {
+    info = JSON.parse(await readFile(join(home, "app.json"), "utf8"));
+  } catch {
+    throw new Error("The JustCreate desktop app isn't running (no app.json in " + home + "). Start it, then try again.");
+  }
+  if (!Number.isInteger(info.port) || typeof info.token !== "string") throw new Error("app.json is not the desktop app's.");
+  let res: Response;
+  try {
+    res = await fetch(`http://127.0.0.1:${info.port}/tools/${tool}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-justcreate-sync": info.token },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error("The JustCreate desktop app isn't answering. Start it, then try again.");
+  }
+  const out = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok) throw new Error(out.error ?? `JustCreate app ${res.status}${res.status === 404 ? ": update the app" : ""}`);
+  return out;
+}
+
+async function imageBody(path: string, region?: number[]) {
+  const ext = extname(path).toLowerCase();
+  if (!IMAGE_TYPES.has(ext)) throw new Error(`Not an image file this tool reads (${[...IMAGE_TYPES].join(", ")}): ${path}`);
+  const info = await stat(path).catch(() => null);
+  if (!info?.isFile()) throw new Error(`No such file: ${path}`);
+  if (info.size > MAX_IMAGE) throw new Error("Image over 30 MB: crop it first.");
+  return { image: (await readFile(path)).toString("base64"), ...(region ? { region } : {}) };
+}
+
+const regionSchema = z
+  .array(z.number())
+  .length(4)
+  .optional()
+  .describe("Only this part of the image: [x0, y0, x1, y1] in image pixels");
+
+const localTool = { readOnlyHint: true, openWorldHint: false } as const;
+
+server.registerTool(
+  "get_colors",
+  {
+    title: "Colours in an image",
+    description:
+      "Measures an image's colours with JustCreate's Color Tool (runs in the desktop app on this machine): a palette of exact " +
+      "pixel hex values with their share of the image, roles (canvas, surface, ink, cta, accent), WCAG contrast of the role pairs, " +
+      "temperature, harmony tags and light/dark mode. Use it before writing CSS from a screenshot or mockup: copy these hex " +
+      "values instead of guessing them.",
+    inputSchema: {
+      path: z.string().describe("Absolute path of a PNG, JPEG, WebP or GIF on this machine"),
+      region: regionSchema,
+      k: z.number().int().min(1).max(16).optional().describe("Palette size (default 8)"),
+    },
+    annotations: localTool,
+  },
+  safe(async ({ path, region, k }) => {
+    const r = await desktopTool<{
+      roles: Record<string, string>;
+      palette: { hex: string; pct: number; role: string | null }[];
+      contrast: { pair: string; ratio: number; wcag: string }[];
+      temperature: string;
+      harmony: string[];
+      mode: string;
+      confidence: number;
+    }>("color", { ...(await imageBody(path, region)), ...(k ? { k } : {}) });
+    const lines = [
+      `Roles: ${Object.entries(r.roles).map(([role, hex]) => `${role} ${hex}`).join(", ") || "none found"}`,
+      `Palette: ${r.palette.map((p) => `${p.hex} ${p.pct}%${p.role ? ` (${p.role})` : ""}`).join(", ")}`,
+      r.contrast.length ? `Contrast: ${r.contrast.map((c) => `${c.pair} ${c.ratio}:1 ${c.wcag}`).join(", ")}` : null,
+      `${r.mode} mode, ${r.temperature}, ${r.harmony.join(" + ")}; role confidence ${r.confidence}`,
+      "Hex values are exact pixel colours.",
+      "",
+      JSON.stringify(r),
+    ];
+    return text(lines.filter((l) => l !== null).join("\n"));
+  }),
+);
+
+server.registerTool(
+  "find_font",
+  {
+    title: "Fonts in an image",
+    description:
+      "Reads the text in an image and finds look-alike fonts with JustCreate's Font Tool (desktop app on this machine): per role " +
+      "(display, heading, body, label, mono) the category, size and weight in image pixels, and the 3 most similar Google Fonts " +
+      "or system fonts with a score; plus a display + body pairing and each text line with its box. These are look-alikes, not " +
+      "an identification: say \"similar to …\" and never claim the image uses that font.",
+    inputSchema: { path: z.string().describe("Absolute path of a PNG, JPEG, WebP or GIF on this machine"), region: regionSchema },
+    annotations: localTool,
+  },
+  safe(async ({ path, region }) => {
+    const r = await desktopTool<{
+      roles: Record<string, { category: string; size_px: number; weight: number; confidence: number; family?: string;
+        candidates?: { family: string; score: number }[] }>;
+      pairing: { display: string | null; body: string | null };
+      lines: unknown[];
+      disclaimer: string | null;
+    }>("font", await imageBody(path, region));
+    const roles = Object.entries(r.roles).map(([role, g]) => {
+      const who = g.family
+        ? `"${g.family}" (from the page)`
+        : g.candidates?.length
+          ? `similar to ${g.candidates.map((c) => `${c.family} ${Math.round(c.score * 100)}%`).join(", ")}`
+          : "no confident look-alike";
+      return `- ${role}: ${g.category}, ~${g.size_px}px, weight ${g.weight}; ${who}`;
+    });
+    if (!roles.length) return text("No readable text in this image.");
+    return text(
+      [
+        ...roles,
+        `Pairing: ${r.pairing.display ?? "?"} + ${r.pairing.body ?? "?"}`,
+        r.disclaimer ? `Note: ${r.disclaimer}.` : "",
+        "",
+        JSON.stringify(r),
+      ].join("\n"),
+    );
   }),
 );
 

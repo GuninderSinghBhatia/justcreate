@@ -16,6 +16,7 @@ export function backoffMs(attempts: number, random = Math.random) {
 export function describeState(state: DesktopState): string {
   switch (state.state) {
     case 'connected':
+      if (state.appRunning === false) return 'The desktop app is closed: captures wait until it starts';
       return `Desktop app connected${state.appVersion ? ` (v${state.appVersion})` : ''}`;
     case 'not_installed':
       return 'The JustCreate desktop app is not installed';
@@ -28,6 +29,30 @@ export function describeState(state: DesktopState): string {
     case 'unknown':
       return 'Not checked yet';
   }
+}
+
+/** What the popup offers for a state: start the closed app, get the app, or nothing. */
+export function desktopFix(state: DesktopState | undefined): 'start' | 'install' | 'update' | null {
+  if (!state) return null;
+  if (state.state === 'connected') return state.appRunning === false ? 'start' : null;
+  if (state.state === 'not_installed') return 'install';
+  if (state.state === 'incompatible') return state.update === 'app' ? 'update' : null;
+  return null;
+}
+
+/**
+ * First run after install: if the desktop app's host answers, captures go to the app (the
+ * local-first default) and a closed app is started. Without the host nothing changes (web account).
+ */
+export async function firstRun(
+  client: Pick<DesktopClient, 'check' | 'startApp'>,
+  setTarget: (target: 'desktop') => Promise<unknown>,
+): Promise<DesktopState> {
+  const state = await client.check();
+  if (state.state !== 'connected') return state;
+  await setTarget('desktop');
+  if (state.appRunning === false) await client.startApp();
+  return client.check();
 }
 
 export interface DesktopSync {

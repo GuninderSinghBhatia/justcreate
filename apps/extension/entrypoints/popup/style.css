@@ -171,3 +171,29 @@ footer {
 .status[data-tone='error'] {
   color: #b91c1c;
 }
+
+.status[data-tone='warn'] {
+  color: #b45309;
+}
+
+.fix {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+
+a.button {
+  flex: 1;
+  padding: 7px 10px;
+  border-radius: 6px;
+  text-align: center;
+  text-decoration: none;
+  font-size: 13px;
+}
+
+a.button.primary {
+  background: var(--accent-bg);
+  color: var(--accent-fg);
+  font-weight: 600;
+}

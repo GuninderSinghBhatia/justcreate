@@ -2,12 +2,16 @@ import {
   captureMessages,
   checkHello,
   isAck,
+  isStartAppResult,
+  isStatusResult,
   isToolResult,
   PROTOCOL_VERSION,
   toolMessages,
   type Ack,
   type DesktopCapture,
   type HelloReply,
+  type StartAppResult,
+  type StatusResult,
   type ToolRequest,
   type ToolResultMessage,
 } from './protocol';
@@ -22,7 +26,8 @@ export interface NativePort {
 
 export type DesktopState =
   | { state: 'unknown' }
-  | { state: 'connected'; appVersion?: string }
+  /** The host answered. `appRunning` false: the app itself is closed (captures wait in the queue). */
+  | { state: 'connected'; appVersion?: string; appRunning?: boolean }
   | { state: 'not_installed' }
   | { state: 'incompatible'; update: 'extension' | 'app'; appVersion?: string }
   | { state: 'unreachable'; reason: string };
@@ -33,7 +38,9 @@ export type ToolOutcome =
   | { ok: true; result: Record<string, unknown> }
   | { ok: false; error: string; state?: Exclude<DesktopState, { state: 'connected' }> };
 
-type Reply = Ack | ToolResultMessage;
+type Reply = Ack | ToolResultMessage | StartAppResult | StatusResult;
+
+export type StartOutcome = { ok: true } | { ok: false; error: string };
 
 export interface ClientOptions {
   connect: () => NativePort;
@@ -45,6 +52,8 @@ export interface ClientOptions {
   ackTimeoutMs?: number;
   /** From a tool request to its result (OCR of a big image on a slow CPU). */
   toolTimeoutMs?: number;
+  /** From start_app to its result (the host waits up to 45 s for the app). */
+  startTimeoutMs?: number;
   /** Close the port after this long with nothing to send, so the host process can exit. */
   idleMs?: number;
   onState?: (state: DesktopState) => void;
@@ -73,12 +82,28 @@ export class DesktopClient {
     return this.current;
   }
 
-  /** Connects (if needed) and reports what the app said. */
+  /** Connects (if needed) and reports what the app said. On a connection that was already open,
+   * asks the host again whether the app is up (it may have closed or started since). */
   async check(): Promise<DesktopState> {
+    const fresh = this.connection === null;
     const conn = await this.open();
     if (!('port' in conn)) return conn;
+    if (!fresh) await this.lane.then(() => this.refresh(conn));
     this.armIdle();
     return this.current;
+  }
+
+  private async refresh(conn: Connection) {
+    if (conn.closed) return;
+    const id = `status-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const reply = new Promise<Reply | null>((resolve) => conn.pending.set(id, resolve));
+    conn.port.postMessage({ type: 'status', id });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), 3000)));
+    const result = await Promise.race([reply, timeout]);
+    clearTimeout(timer);
+    conn.pending.delete(id);
+    if (result && isStatusResult(result)) this.appRunning(result.app_running); // older hosts ack "rejected": keep what we know
   }
 
   send(capture: DesktopCapture): Promise<SendResult> {
@@ -90,6 +115,13 @@ export class DesktopClient {
   /** Runs the desktop app's Color or Font tool on an image. Shares the lane with captures (chunks must not interleave). */
   tool(request: ToolRequest): Promise<ToolOutcome> {
     const run = this.lane.then(() => this.toolNow(request));
+    this.lane = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Asks the host to start the desktop app (it does nothing if the app already answers). */
+  startApp(): Promise<StartOutcome> {
+    const run = this.lane.then(() => this.startNow());
     this.lane = run.catch(() => undefined);
     return run;
   }
@@ -153,11 +185,13 @@ export class DesktopClient {
           if (!compat.ok) return fail({ state: 'incompatible', update: compat.update, appVersion: compat.appVersion });
           greeted = true;
           conn.appVersion = compat.appVersion;
-          this.setState({ state: 'connected', appVersion: compat.appVersion });
+          this.setState({ state: 'connected', appVersion: compat.appVersion, appRunning: reply.app_running ?? true });
           resolve(conn);
           return;
         }
-        if (isAck(message) || isToolResult(message)) conn.pending.get(message.id)?.(message);
+        if (isAck(message) || isToolResult(message) || isStartAppResult(message) || isStatusResult(message)) {
+          conn.pending.get(message.id)?.(message);
+        }
       });
 
       try {
@@ -203,7 +237,37 @@ export class DesktopClient {
     }
     if (result === null) return this.lost();
     this.armIdle();
+    // The ack says whether the app itself is up: keep the badge truthful between handshakes.
+    if (result.status === 'saved' || result.status === 'duplicate') this.appRunning(true);
+    else if (result.status === 'busy' && /app_not_(running|ready)/.test(result.error ?? '')) this.appRunning(false);
     return { ok: true, ack: result };
+  }
+
+  private async startNow(): Promise<StartOutcome> {
+    clearTimeout(this.idleTimer);
+    const conn = await this.open();
+    if (!('port' in conn)) return { ok: false, error: 'The desktop app is not installed or not reachable' };
+    const id = `start-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const reply = new Promise<Reply | null>((resolve) => conn.pending.set(id, resolve));
+    conn.port.postMessage({ type: 'start_app', id });
+    const { startTimeoutMs = 60_000 } = this.options;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<'timeout'>((resolve) => (timer = setTimeout(() => resolve('timeout'), startTimeoutMs)));
+    const result = await Promise.race([reply, timeout]);
+    clearTimeout(timer);
+    conn.pending.delete(id);
+    if (result === null) return { ok: false, error: 'Connection lost' };
+    this.armIdle();
+    if (result === 'timeout') return { ok: false, error: 'The desktop app took too long to start' };
+    if (!isStartAppResult(result)) return { ok: false, error: 'Update the JustCreate app to start it from here' };
+    this.appRunning(result.ok);
+    return result.ok ? { ok: true } : { ok: false, error: result.error ?? "The desktop app couldn't be started" };
+  }
+
+  /** What a reply told us about the app itself (the host is up either way). */
+  private appRunning(running: boolean) {
+    const now = this.current;
+    if (now.state === 'connected' && now.appRunning !== running) this.setState({ ...now, appRunning: running });
   }
 
   private async toolNow(request: ToolRequest): Promise<ToolOutcome> {
@@ -233,7 +297,7 @@ export class DesktopClient {
     }
     if (result === null) return { ok: false, error: 'Connection lost' };
     this.armIdle();
-    if (isAck(result)) return { ok: false, error: 'Update the JustCreate app to use this tool' }; // an older host
+    if (!isToolResult(result)) return { ok: false, error: 'Update the JustCreate app to use this tool' }; // an older host
     if (result.error !== undefined) return { ok: false, error: result.error };
     return { ok: true, result: result.result };
   }

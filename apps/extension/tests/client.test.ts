@@ -38,7 +38,7 @@ describe('handshake', () => {
   it('connects and reports the app version', async () => {
     const { host, client } = setup();
     host.appVersion = '2.3.4';
-    expect(await client.check()).toEqual({ state: 'connected', appVersion: '2.3.4' });
+    expect(await client.check()).toEqual({ state: 'connected', appVersion: '2.3.4', appRunning: true });
     expect(host.sent[0]).toEqual({ type: 'hello', protocol: 1, extension_version: '0.1.0' });
   });
 

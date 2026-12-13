@@ -1,6 +1,6 @@
 import { imageUrlCandidates, type CapturePayload } from '@justcreate/shared';
 import { flushQueue, upload, type UploadResult } from '../lib/api';
-import { createDesktopSync, describeState } from '../lib/desktop';
+import { createDesktopSync, describeState, desktopFix, firstRun } from '../lib/desktop';
 import { DesktopClient, type DesktopState } from '../lib/native/client';
 import { HOST_NAME, type DesktopCapture } from '../lib/native/protocol';
 import type { DomMeasured } from '../lib/measure/types';
@@ -51,7 +51,11 @@ export default defineBackground(() => {
   });
   desktop = createDesktopSync(desktopClient);
 
-  browser.runtime.onInstalled.addListener(() => {
+  browser.runtime.onInstalled.addListener((details) => {
+    // Fresh install: find the desktop app and send captures there (no ids or tokens to paste).
+    if (details.reason === 'install') {
+      void firstRun(desktopClient, (target) => setSettings({ target })).then(() => updateBadge());
+    }
     browser.contextMenus.removeAll(() => {
       const add = (props: Browser.contextMenus.CreateProperties) => browser.contextMenus.create(props);
       add({ id: MENU.image, title: 'Save image to JustCreate', contexts: ['image'] });
@@ -139,9 +143,15 @@ export default defineBackground(() => {
   }
 });
 
-/** The popup and other pages of this extension (not content scripts, which run inside web pages). */
-function fromExtensionPage(sender: { id?: string; tab?: unknown; url?: string }) {
-  return sender.id === browser.runtime.id && !sender.tab && Boolean(sender.url?.startsWith(browser.runtime.getURL('/')));
+/**
+ * The popup and other pages of this extension (not content scripts, which run inside web pages: their
+ * sender.url is the page's). The popup may also be open in a tab of its own (popup.html), top frame
+ * only; the extension lists no web-accessible resources, so no website can load or frame its pages.
+ */
+function fromExtensionPage(sender: { id?: string; tab?: { url?: string }; url?: string; frameId?: number }) {
+  const own = browser.runtime.getURL('/');
+  if (sender.id !== browser.runtime.id || !sender.url?.startsWith(own)) return false;
+  return !sender.tab || (sender.frameId === 0 && Boolean(sender.tab.url?.startsWith(own)));
 }
 
 function fromConnectPage(sender: { id?: string; url?: string }) {
@@ -163,6 +173,7 @@ async function handlePopup(message: BackgroundRequest): Promise<unknown> {
         settings,
         desktop: state,
         desktopText: state && describeState(state),
+        desktopFix: desktopFix(state),
       } satisfies StatusResponse;
     }
     case 'connected':
@@ -174,6 +185,12 @@ async function handlePopup(message: BackgroundRequest): Promise<unknown> {
       return { ok: true };
     case 'retryQueue':
       return { saved: await retryQueue(true) };
+    case 'startApp': {
+      const outcome = await desktopClient.startApp();
+      if (outcome.ok) void retryQueue(true); // the app is up: everything waiting goes now
+      await updateBadge();
+      return outcome;
+    }
     case 'settings': {
       const settings = await setSettings(message.change);
       if (settings.target !== 'desktop') desktopClient.close();
@@ -450,7 +467,7 @@ async function retryQueue(force = false) {
 
 const BADGE = { connected: '#15803d', queued: '#b45309', error: '#b91c1c' };
 
-/** Toolbar badge: desktop app connected (●) / captures waiting (n) / desktop app problem (!). */
+/** Toolbar badge: desktop app connected (●) / app closed (○) / captures waiting (n) / desktop app problem (!). */
 async function updateBadge() {
   const [{ target }, queued] = await Promise.all([getSettings(), queueSize()]);
   const set = async (text: string, color: string, title: string) => {
@@ -465,6 +482,7 @@ async function updateBadge() {
   const broken = state.state === 'not_installed' || state.state === 'incompatible';
   if (broken || (state.state === 'unreachable' && !queued)) return set('!', BADGE.error, `JustCreate: ${describeState(state)}`);
   if (queued) return set(String(queued), BADGE.queued, `JustCreate: ${waiting}. ${describeState(state)}`);
+  if (state.state === 'connected' && state.appRunning === false) return set('○', BADGE.queued, `JustCreate: ${describeState(state)}`);
   if (state.state === 'connected') return set('●', BADGE.connected, `JustCreate: ${describeState(state)}`);
   return set('', BADGE.connected, 'JustCreate');
 }

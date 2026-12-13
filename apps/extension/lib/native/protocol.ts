@@ -6,7 +6,8 @@
  *      extension → host  {"type": "hello", "protocol": 1, "extension_version": "0.1.0"}
  *      host → extension  {"type": "hello", "app_version": "1.2.0",
  *                         "protocol": {"min": 1, "max": 1},
- *                         "min_extension_version": "0.1.0"}          // optional
+ *                         "min_extension_version": "0.1.0",          // optional
+ *                         "app_running": true}                       // the app answers (hosts from 0.2)
  *    The extension sends nothing else until the reply arrives. Incompatible (our protocol is
  *    outside the host's range, or we're older than `min_extension_version`) → the extension stops
  *    and shows "Please update". The host may also refuse directly:
@@ -34,6 +35,14 @@
  *      {"type": "ack", "id", "status": "busy", "retry_after": s}  // keep it, resend later
  *    Missing or broken chunks are acked "rejected" if the bytes can't be right (bad sha256), "busy"
  *    if the host lost them (restarted mid-capture). Resending is always safe: the app dedupes by hash.
+ *
+ * 4. Start the app (popup button, first run):
+ *      extension → host  {"type": "start_app", "id"}
+ *      host → extension  {"type": "start_app_result", "id", "ok": true | false, "error"?}
+ *    The host launches the installed app in the background and answers once it is up (≤ 45 s).
+ *    An older host acks it "rejected" (unknown type).
+ *      extension → host  {"type": "status", "id"}
+ *      host → extension  {"type": "status_result", "id", "app_running"}   // on an open connection
  */
 
 import type { DomMeasured } from '../measure/types';
@@ -54,7 +63,32 @@ export interface HelloReply {
   app_version?: string;
   protocol?: { min: number; max: number };
   min_extension_version?: string;
+  /** The app answers (the host checked /health). Missing from older hosts: then assume it does. */
+  app_running?: boolean;
   error?: 'update_extension' | 'update_app' | string;
+}
+
+export interface StartAppResult {
+  type: 'start_app_result';
+  id: string;
+  ok: boolean;
+  error?: string;
+}
+
+export interface StatusResult {
+  type: 'status_result';
+  id: string;
+  app_running: boolean;
+}
+
+export function isStatusResult(message: unknown): message is StatusResult {
+  const m = message as Partial<StatusResult> | null;
+  return Boolean(m && m.type === 'status_result' && typeof m.id === 'string' && typeof m.app_running === 'boolean');
+}
+
+export function isStartAppResult(message: unknown): message is StartAppResult {
+  const m = message as Partial<StartAppResult> | null;
+  return Boolean(m && m.type === 'start_app_result' && typeof m.id === 'string' && typeof m.ok === 'boolean');
 }
 
 export type ImageField = { data: string } | { url: string } | { chunks: number; size: number; sha256: string };
@@ -84,7 +118,7 @@ export interface ChunkMessage {
 export type Ack =
   | { type: 'ack'; id: string; status: 'saved' | 'duplicate'; image_id?: string }
   | { type: 'ack'; id: string; status: 'rejected'; error?: string }
-  | { type: 'ack'; id: string; status: 'busy'; retry_after?: number };
+  | { type: 'ack'; id: string; status: 'busy'; retry_after?: number; error?: string };
 
 export type Compatibility =
   | { ok: true; appVersion?: string }

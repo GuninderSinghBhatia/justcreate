@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { randomBytes } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { backoffMs, createDesktopSync, describeState } from '../lib/desktop';
+import { backoffMs, createDesktopSync, describeState, desktopFix, firstRun } from '../lib/desktop';
 import { DesktopClient } from '../lib/native/client';
 import type { DesktopCapture } from '../lib/native/protocol';
 import { enqueue, listQueue, queueSize } from '../lib/queue';
@@ -146,5 +146,74 @@ describe('describeState', () => {
     expect(describeState({ state: 'not_installed' })).toMatch(/not installed/);
     expect(describeState({ state: 'incompatible', update: 'app' })).toBe('Please update the JustCreate desktop app');
     expect(describeState({ state: 'connected', appVersion: '1.0.0' })).toBe('Desktop app connected (v1.0.0)');
+  });
+});
+
+describe('app closed behind a working host (Part 4 §23.7)', () => {
+  it('reports the app closed, offers to start it, and starts it', async () => {
+    host.appClosed = true;
+    const state = await client.check();
+    expect(state).toMatchObject({ state: 'connected', appRunning: false });
+    expect(describeState(state)).toMatch(/closed/);
+    expect(desktopFix(state)).toBe('start');
+    expect(await client.startApp()).toEqual({ ok: true });
+    expect(client.state).toMatchObject({ state: 'connected', appRunning: true });
+    expect(desktopFix(client.state)).toBeNull();
+  });
+
+  it('a busy app_not_running ack flips the state to closed, a save flips it back', async () => {
+    const s = sync();
+    await client.check();
+    host.appClosed = true;
+    expect((await s.save(capture())).status).toBe('queued');
+    expect(client.state).toMatchObject({ appRunning: false });
+    host.appClosed = false;
+    expect((await s.save(capture())).status).toBe('saved');
+    expect(client.state).toMatchObject({ appRunning: true });
+  });
+
+  it('passes on a start failure and an old host', async () => {
+    host.appClosed = true;
+    host.startError = 'not installed here';
+    expect(await client.startApp()).toEqual({ ok: false, error: 'not installed here' });
+    host.startError = undefined;
+    host.oldHost = true;
+    client.close();
+    expect((await client.startApp()).ok).toBe(false);
+  });
+
+  it('install / update fixes', () => {
+    expect(desktopFix({ state: 'not_installed' })).toBe('install');
+    expect(desktopFix({ state: 'incompatible', update: 'app' })).toBe('update');
+    expect(desktopFix({ state: 'incompatible', update: 'extension' })).toBeNull();
+    expect(desktopFix({ state: 'connected' })).toBeNull(); // older host: no app_running, assume up
+  });
+});
+
+describe('first run', () => {
+  it('switches to the desktop app and starts it when the host answers', async () => {
+    host.appClosed = true;
+    const targets: string[] = [];
+    const state = await firstRun(client, async (t) => targets.push(t));
+    expect(targets).toEqual(['desktop']);
+    expect(host.starts).toBe(1);
+    expect(state).toMatchObject({ state: 'connected', appRunning: true });
+  });
+
+  it('changes nothing without the host', async () => {
+    host.installed = false;
+    const targets: string[] = [];
+    expect((await firstRun(client, async (t) => targets.push(t))).state).toBe('not_installed');
+    expect(targets).toEqual([]);
+  });
+});
+
+describe('status on an open connection', () => {
+  it('asks the host again whether the app is up', async () => {
+    expect(await client.check()).toMatchObject({ appRunning: true });
+    host.appClosed = true;
+    expect(await client.check()).toMatchObject({ state: 'connected', appRunning: false });
+    host.appClosed = false;
+    expect(await client.check()).toMatchObject({ appRunning: true });
   });
 });

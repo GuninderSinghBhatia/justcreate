@@ -66,6 +66,7 @@ export type BackgroundRequest =
   | { kind: 'savePage'; note?: string; tabId: number }
   | { kind: 'screenshot'; mode: ScreenshotMode; note?: string; tabId: number }
   | { kind: 'retryQueue' }
+  | { kind: 'startApp' }
   | { kind: 'disconnect' }
   | { kind: 'settings'; change: Partial<import('./settings').Settings> }
   | { kind: 'connected'; session: import('@justcreate/shared').ExtensionSession };
@@ -78,6 +79,8 @@ export interface StatusResponse {
   /** Only when the target is the desktop app: what the handshake said. */
   desktop?: import('./native/client').DesktopState;
   desktopText?: string;
+  /** What the popup can offer to fix the desktop state. */
+  desktopFix?: 'start' | 'install' | 'update' | null;
 }
 
 /** Content script → background: the hover button over an image was clicked. */

@@ -56,6 +56,11 @@ export class FakeHost {
   installed = true;
   /** False: the host starts but the app behind it is gone (exits right away). */
   running = true;
+  /** The host answers but the app behind it is closed (hello app_running false, captures busy). */
+  appClosed = false;
+  /** start_app fails with this error. */
+  startError?: string;
+  starts = 0;
   /** Never answers the hello. */
   silent = false;
   /** Answers the hello, then never acks. */
@@ -108,7 +113,17 @@ export class FakeHost {
           app_version: this.appVersion,
           protocol: this.protocol,
           min_extension_version: this.minExtensionVersion,
+          ...(this.oldHost ? {} : { app_running: !this.appClosed }),
         });
+      case 'status':
+        if (this.oldHost) return port.deliver({ type: 'ack', id: message.id, status: 'rejected', error: "unknown message type 'status'" });
+        return port.deliver({ type: 'status_result', id: message.id, app_running: !this.appClosed });
+      case 'start_app':
+        if (this.oldHost) return port.deliver({ type: 'ack', id: message.id, status: 'rejected', error: "unknown message type 'start_app'" });
+        this.starts++;
+        if (this.startError) return port.deliver({ type: 'start_app_result', id: message.id, ok: false, error: this.startError });
+        this.appClosed = false;
+        return port.deliver({ type: 'start_app_result', id: message.id, ok: true });
       case 'chunk': {
         const parts = this.chunks.get(message.id) ?? [];
         parts[message.index] = message.data;
@@ -136,6 +151,7 @@ export class FakeHost {
   private capture(message: any) {
     const ack = (rest: object) => ({ type: 'ack', id: message.id, ...rest });
     if (this.busyFor !== null) return ack({ status: 'busy', retry_after: this.busyFor });
+    if (this.appClosed) return ack({ status: 'busy', error: 'app_not_running', retry_after: 30 });
 
     let bytes: Buffer;
     const image = message.image;

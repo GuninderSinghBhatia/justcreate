@@ -26,6 +26,8 @@ const JCBoard = (() => {
     detail: null, // {type: "image", id} | {type: "spec", clusterId}
     jobs: [],
     timer: null,
+    events: null, // EventSource on /ui/api/events: captures and finished jobs show at once
+    live: false, // the event stream is open (polling then slows down)
     watching: null, // job we stream into the side panel: {kind, board_id?, reference_id?}
   };
 
@@ -41,6 +43,23 @@ const JCBoard = (() => {
     await loadBoard();
     await loadJobs();
     start();
+    listen();
+  }
+
+  // Live view: a capture or a finished job reloads what it touches (debounced: a batch is one reload).
+  function listen() {
+    if (state.events || typeof EventSource === "undefined") return;
+    const es = new EventSource("/ui/api/events", { withCredentials: true });
+    state.events = es;
+    let pending = null;
+    const later = (fn) => {
+      clearTimeout(pending);
+      pending = setTimeout(() => fn().catch(() => {}), 250);
+    };
+    es.onopen = () => { state.live = true; };
+    es.onerror = () => { state.live = false; }; // the browser reconnects by itself (retry: 3 s)
+    es.addEventListener("image.saved", () => later(refreshCounts));
+    es.addEventListener("job.finished", () => later(loadJobs));
   }
 
   async function loadBoard() {
@@ -59,6 +78,7 @@ const JCBoard = (() => {
     const before = new Map(state.jobs.map((j) => [j.id, j.status]));
     state.jobs = data.jobs;
     renderJobs(data.counts);
+    renderModel(data.model);
     // A job of this board finished since the last look: show its result.
     const finished = state.jobs.some((j) => before.has(j.id) && before.get(j.id) !== j.status &&
       (j.board_id === state.boardId || (state.board && state.board.images.some((i) => i.id === j.reference_id))));
@@ -76,8 +96,9 @@ const JCBoard = (() => {
     state.timer = setInterval(() => {
       tick += 1;
       const busy = state.jobs.some((j) => j.status === "pending" || j.status === "running");
-      if (busy || tick % 4 === 0) loadJobs().catch(() => {});
-      if (!busy && tick % 4 === 0) refreshCounts().catch(() => {});
+      const every = state.live ? 20 : 4; // with the live stream open, polls are only a safety net
+      if (busy || tick % every === 0) loadJobs().catch(() => {});
+      if (!busy && tick % every === 0) refreshCounts().catch(() => {});
     }, 1500);
   }
 
@@ -275,7 +296,7 @@ const JCBoard = (() => {
         } } }),
       ),
       el("pre", { id: "stream", class: "doc", hidden: !(d.design || writing), textContent: d.design ? d.design.markdown : "" }),
-      d.design ? docTools(d.design.markdown, "DESIGN.md", `${d.design.kind === "draft" ? "Draft from measured values" : "Written by"} ${d.design.model}`) : null,
+      d.design ? docTools(d.design.markdown, "DESIGN.md", `${d.design.kind === "draft" ? "Draft from measured values" : "Written by"} ${d.design.model}${d.design.fallback_from ? " (fine-tuned model failed; fallback)" : ""}`) : null,
     ].filter(Boolean));
   }
 
@@ -332,6 +353,26 @@ const JCBoard = (() => {
 
   const KIND = { analyze: "Analyse image", cluster: "Cluster board", spec: "design.md", design: "Image DESIGN.md", embed: "Embed" };
 
+  // The fine-tuned model's endpoint: say so while it starts instead of looking stuck.
+  const MODEL_STATE = {
+    warming: "Fine-tuned model warming up: a sleeping endpoint takes a few minutes to start. Jobs wait and run once it is up.",
+    down: "Fine-tuned model not answering: the fallback model writes for now.",
+    limited: "Daily limit reached on the fine-tuned model",
+  };
+  function renderModel(model) {
+    const box = q("#model-status");
+    if (!box) return;
+    let text = model && MODEL_STATE[model.state];
+    if (text && model.state === "limited") {
+      const at = model.resets_at ? new Date(model.resets_at * 1000) : null;
+      text += at ? `: resets at ${at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "";
+      text += ". The fallback model writes until then, or jobs wait.";
+    }
+    box.hidden = !text;
+    box.textContent = text || "";
+    box.title = (model && model.detail) || "";
+  }
+
   function renderJobs(counts) {
     q("#job-counts").textContent = `${counts.running} running · ${counts.pending} waiting · ${counts.failed} failed`;
     const list = q("#job-list");
@@ -343,7 +384,8 @@ const JCBoard = (() => {
         el("span", { class: "status" }, j.status),
         el("span", {}, KIND[j.kind] || j.kind),
         el("span", { class: "muted small" }, `${(j.updated_at || "").replace("T", " ").slice(5, 16)}${j.attempts > 1 ? ` · try ${j.attempts}` : ""}`),
-        j.error ? el("span", { class: "error small", title: j.error }, j.error.slice(0, 90)) : null,
+        j.error ? el("span", { class: j.status === "failed" ? "error small" : "muted small", title: j.error },
+          j.error.slice(0, 90)) : null,
         j.status === "failed" ? el("button", { type: "button", class: "mini", textContent: "Retry",
           on: { click: () => act(`/ui/api/jobs/${j.id}/retry`, {}, "Queued again.").then(loadJobs) } }) : null,
       ));

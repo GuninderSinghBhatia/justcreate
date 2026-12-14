@@ -255,7 +255,7 @@ def test_spec_job_already_saved_is_not_written_twice(monkeypatch):
 def test_spec_versions_record_their_job(monkeypatch):
     saved = {}
     monkeypatch.setattr(spec, "load_board", lambda *a, **k: type("B", (), {"refs": ["r"]})())
-    monkeypatch.setattr(spec, "_with_fallback", lambda s, call: ({}, "m", None))
+    monkeypatch.setattr(spec, "_with_fallback", lambda s, call: ({}, "m", None, None))
     monkeypatch.setattr(spec, "assemble", lambda board, sections: "# doc")
     monkeypatch.setattr(spec, "with_reference_map", lambda md, board: md)
     monkeypatch.setattr(spec, "save_version", lambda db, u, b, md, kind, sources: saved.update(sources))

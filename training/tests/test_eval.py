@@ -114,3 +114,34 @@ def test_load_rows_and_compare_table(tmp_path, row):
 
     table = sft_data.compare_table({"v3": {"n": 2, "value_fidelity_%": 10.0}, "v4": {"n": 2, "value_fidelity_%": 98.5}})
     assert "| value_fidelity_% | 10.0 | 98.5 |" in table and table.splitlines()[0] == "| metric | v3 | v4 |"
+
+
+def _break(md: str) -> str:
+    """The v3 slip: description as an unindented, `> `-quoted block scalar."""
+    head, fm, body = md.split("---\n", 2)
+    lines = [ln for ln in fm.split("\n") if not ln.startswith("description:")]
+    lines.insert(1, "description: >-\n> A calm editorial site\n> with a warm canvas.")
+    return "---\n" + "\n".join(lines) + "---\n" + body
+
+
+def test_repair_fixes_unindented_block_scalar(row):
+    broken = _break(row["design_md"])
+    assert not metrics.score(broken, row)["front_matter_valid"]
+    s = metrics.score(broken, row, repaired=True)
+    assert s["repaired"] and s["front_matter_valid"] and s["value_fidelity"] == 1.0
+    assert align.split(metrics.repair(broken))[0]["description"] == "A calm editorial site with a warm canvas."
+
+
+def test_repair_fixes_fence_and_missing_delimiters(row):
+    _, fm, body = row["design_md"].split("---\n", 2)
+    fenced = "```markdown\n" + fm + body.lstrip("\n") + "```\n"
+    s = metrics.score(fenced, row, repaired=True)
+    assert s["repaired"] and s["front_matter_valid"] and s["sections_complete"]
+
+
+def test_repair_leaves_good_and_hopeless_outputs_alone(row):
+    assert metrics.repair(row["design_md"]) == row["design_md"]
+    s = metrics.score(row["design_md"], row, repaired=True)
+    assert s["front_matter_valid"] and not s["repaired"]
+    assert metrics.repair("## Overview\n\nJust prose.") == "## Overview\n\nJust prose."
+    assert not metrics.score("## Overview\n\nJust prose.", row, repaired=True)["front_matter_valid"]

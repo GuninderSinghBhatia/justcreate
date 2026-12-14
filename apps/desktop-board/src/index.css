@@ -1,0 +1,9 @@
+/* The web app's styles as they are, with its fonts from this app (no Google Fonts: works offline). */
+@import "@fontsource-variable/nunito";
+@import "../../web/src/app/globals.css";
+@source "../../web/src";
+
+:root {
+  --font-nunito: "Nunito Variable";
+  --font-geist-mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+}

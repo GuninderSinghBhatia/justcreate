@@ -145,3 +145,4 @@ button.mini { padding: 1px 7px; font-size: 12px; border-radius: 4px; }
 .good-text { color: var(--accent); }
 .tool-font h3, #tool-results h3 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 14px 0 4px; }
 .small { font-size: 13px; }
+.model-status { margin: 0 0 6px; padding: 6px 8px; border-left: 3px solid var(--muted); background: color-mix(in srgb, var(--muted) 10%, transparent); }

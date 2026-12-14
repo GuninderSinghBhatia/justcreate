@@ -257,10 +257,17 @@ class SqliteQueue:
                     "update jobs set status='failed', error=?, updated_at=? "
                     "where status='running' and updated_at < ? and attempts >= ?",
                     (CRASHED, _ts(now), stale, self.max_attempts))
+                # Pre-emption (Part 4 §25): while a job the user clicked runs or is due, background
+                # work (re-clusters, re-analysis) isn't started, so it has the CPU and the model to itself.
+                user_busy = self._db.execute(
+                    "select 1 from jobs where priority >= ? and ((status='running' and updated_at >= ?) "
+                    "or (status='pending' and run_after <= ?)) limit 1",
+                    (PRIORITY_USER, stale, _ts(now))).fetchone() is not None
+                floor = PRIORITY_BACKGROUND + 1 if user_busy else PRIORITY_BACKGROUND
                 row = self._db.execute(
-                    "select id from jobs where (status='pending' and run_after <= ?) "
-                    "or (status='running' and updated_at < ?) "
-                    "order by priority desc, created_at limit 1", (_ts(now), stale)).fetchone()
+                    "select id from jobs where ((status='pending' and run_after <= ?) "
+                    "or (status='running' and updated_at < ?)) and priority >= ? "
+                    "order by priority desc, created_at limit 1", (_ts(now), stale, floor)).fetchone()
                 job = None
                 if row:
                     job = self._row(self._db.execute(

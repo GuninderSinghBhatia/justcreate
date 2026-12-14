@@ -24,7 +24,7 @@ from PIL import Image
 from pydantic import BaseModel, Field, create_model
 from sklearn.cluster import KMeans
 
-from . import cache, measure
+from . import cache, measure, metrics
 from .config import Settings
 from .db import Supabase, in_list, owned_path
 from .llm import THINK, UNTRUSTED_RULE, Route, prompt_budget, routes, structured, untrusted
@@ -187,18 +187,18 @@ def _run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str,
         if not current:
             section = None  # nothing to patch yet: generate the whole document
     if section:
-        body, model, reason = _with_fallback(settings, lambda r: regenerate_section(settings, board, current["markdown"], section, r, progress))
+        body, model, reason, fallback_from = _with_fallback(settings, lambda r: regenerate_section(settings, board, current["markdown"], section, r, progress))
         if body is None:
             raise RuntimeError(f"couldn't rewrite the section: {reason}")
         markdown = replace_section(current["markdown"], TITLE[section], clean_body(body, board, TITLE[section]))
-        kind, extra = "section", {"section": section}
+        kind, extra = "section", {"section": section, **({"fallback_from": fallback_from} if fallback_from else {})}
     else:
-        sections, model, reason = _with_fallback(settings, lambda r: generate_sections(settings, db, board, r, progress))
+        sections, model, reason, fallback_from = _with_fallback(settings, lambda r: generate_sections(settings, db, board, r, progress))
         if sections is None:
             sections, model, kind = draft_sections(board), "draft-v1", "draft"
             extra = {"fallback_reason": reason}
         else:
-            kind, extra = "generated", {}
+            kind, extra = "generated", {"fallback_from": fallback_from} if fallback_from else {}
         markdown = assemble(board, {k: clean_body(v, board, TITLE[k]) for k, v in sections.items()})
     markdown = with_reference_map(markdown, board)
     save_version(db, user_id, board_id, markdown, kind, {
@@ -209,20 +209,25 @@ def _run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str,
 
 def _with_fallback(settings: Settings, call):
     """The fine-tuned HF model (when routed there), then the current provider's main model, then its
-    cheaper one (separate quota). Returns (result, model, reason): result is None when every model
-    failed, with a short reason the page can show."""
+    cheaper one (separate quota). Returns (result, model, reason, fallback_from): result is None when
+    every model failed, with a short reason the page can show; fallback_from is "hf" when the
+    fine-tuned model was tried and failed (saved with the version and counted in metrics)."""
     chain = spec_routes(settings)
     if not chain:
-        return None, None, "no AI model is configured"
+        return None, None, "no AI model is configured", None
     tried = []
+    fallback_from = None
     for route in chain:
         try:
-            return call(route), route.model, None
+            return call(route), route.model, None, fallback_from
         except Exception as err:  # noqa: BLE001 - quota/outage: try the next model
             tried.append(str(err))
             log.warning("spec generation with %s (%s) failed: %s", route.model, route.provider, str(err)[:300])
+            if route.provider == "hf":
+                fallback_from = "hf"
+                metrics.fallback("spec", "hf", str(err))
     log.warning("all models failed: %s", [t[:160] for t in tried])
-    return None, None, failure_reason(tried)
+    return None, None, failure_reason(tried), fallback_from
 
 
 def spec_routes(settings: Settings) -> list[Route]:

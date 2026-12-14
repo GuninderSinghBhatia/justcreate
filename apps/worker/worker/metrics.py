@@ -42,6 +42,7 @@ class CallRecord:
     retries: int = 0
     ok: bool | None = None
     error: str | None = None
+    finish_reason: str | None = None  # the endpoint's; "length" = cut off at max_tokens
 
     @property
     def tokens_per_sec(self) -> float | None:
@@ -58,6 +59,7 @@ _calls: deque[CallRecord] = deque(maxlen=WINDOW)
 _jobs: deque[tuple[str, bool, float]] = deque(maxlen=WINDOW)
 _totals: dict[str, dict[str, int]] = {}
 _job_totals: dict[str, dict[str, int]] = {}
+_fallbacks: dict[str, int] = {}  # task → times the fine-tuned model failed and another model ran
 _sinks: list[Callable[[CallRecord], None]] = []
 _since = time.time()
 
@@ -104,6 +106,19 @@ def estimate(text: str) -> int:
     return max(1, len(text) // 4) if text else 0
 
 
+def finish_reason(reason: str | None) -> None:
+    record = _current.get()
+    if record is not None and reason:
+        record.finish_reason = reason
+
+
+def fallback(task: str, provider: str, error: str = "") -> None:
+    """`provider` failed for `task` and the next model in the chain took over (COLOR_FONT_TOOLS.md §18.7)."""
+    with _lock:
+        _fallbacks[task] = _fallbacks.get(task, 0) + 1
+    log.info("llm fallback", extra={"fields": {"task": task, "from": provider, "error": error[:120]}})
+
+
 def retry() -> None:
     record = _current.get()
     if record is not None:
@@ -114,12 +129,13 @@ def _finish(record: CallRecord) -> None:
     with _lock:
         _calls.append(record)
         totals = _totals.setdefault(record.provider, dict.fromkeys(
-            ("calls", "errors", "retries", "input_tokens", "output_tokens"), 0))
+            ("calls", "errors", "retries", "input_tokens", "output_tokens", "truncated"), 0))
         totals["calls"] += 1
         totals["errors"] += 0 if record.ok else 1
         totals["retries"] += record.retries
         totals["input_tokens"] += record.input_tokens
         totals["output_tokens"] += record.output_tokens
+        totals["truncated"] += record.finish_reason == "length"
         sinks = list(_sinks)
     for sink in sinks:
         try:
@@ -130,7 +146,9 @@ def _finish(record: CallRecord) -> None:
         "provider": record.provider, "model": record.model, "task": record.task, "ok": record.ok,
         "error": record.error, "ms": round((record.latency or 0) * 1000),
         "ttft_ms": round(record.ttft * 1000) if record.ttft is not None else None,
-        "input_tokens": record.input_tokens, "output_tokens": record.output_tokens, "retries": record.retries}})
+        "input_tokens": record.input_tokens, "output_tokens": record.output_tokens, "retries": record.retries,
+        "tokens_per_sec": round(record.tokens_per_sec, 1) if record.tokens_per_sec else None,
+        "finish": record.finish_reason}})
 
 
 def job_done(kind: str, ok: bool, seconds: float) -> None:
@@ -152,6 +170,7 @@ def reset() -> None:
         _jobs.clear()
         _totals.clear()
         _job_totals.clear()
+        _fallbacks.clear()
         _sinks.clear()
         _since = time.time()
 
@@ -177,6 +196,7 @@ def snapshot() -> dict:
         jobs = list(_jobs)
         totals = {k: dict(v) for k, v in _totals.items()}
         job_totals = {k: dict(v) for k, v in _job_totals.items()}
+        fallbacks = dict(_fallbacks)
     providers = {}
     for provider, total in totals.items():
         recent = [c for c in calls if c.provider == provider]
@@ -202,6 +222,9 @@ def snapshot() -> dict:
         "since": _since,
         "llm": providers,
         "jobs": by_kind,
+        # The fine-tuned model's fallbacks per task, and over its calls (each failed hf call is one).
+        "fallbacks": fallbacks,
+        "fallback_rate": round(sum(fallbacks.values()) / totals["hf"]["calls"], 4) if totals.get("hf", {}).get("calls") else None,
         "cache": {"hits": hits, "misses": misses, "hit_rate": round(hits / (hits + misses), 4) if hits + misses else None},
         "tokens": {"input": sum(t["input_tokens"] for t in totals.values()),
                    "output": sum(t["output_tokens"] for t in totals.values())},

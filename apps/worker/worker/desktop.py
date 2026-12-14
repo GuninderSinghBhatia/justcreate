@@ -8,7 +8,9 @@ messaging host on POST /sync, new images on GET /events, the SQLite job queue fo
 the auto-updater. It listens on 127.0.0.1 on a free port (DESKTOP_PORT to pin one) and writes
 <JUSTCREATE_HOME>/app.json = {port, token, pid, version} for the host; the token is new every run and
 /sync refuses requests without it. A second copy finds the first one answering, opens its page in
-the browser (settings, metrics, logs: worker/ui.py) and exits; that is what the Start menu entry does.
+the app's own window (pywebview; the browser if there is none: worker/ui.py) and exits when it is
+closed; that is what the Start menu entry does. Started from there with nothing running, the app
+starts and then opens that window the same way.
 
 Settings come from settings.json + the OS keychain (config.load_settings(desktop=True)). Logs are
 JSON lines in <JUSTCREATE_HOME>/logs/app.log (redacted: worker/logs.py); uncaught exceptions go to
@@ -44,19 +46,22 @@ log = logging.getLogger("worker.desktop")
 
 
 SWEEP_SECONDS = 600  # images saved while no job could be queued, and fallback-tagged ones, are picked up this often
+REWARM_SECONDS = 300  # a capture batch wakes a sleeping endpoint at most this often (Part 4 §25)
 
 
 class Pipeline:
     """Runs queued jobs in a background thread: woken at once by wake(), else every `poll` seconds."""
 
-    def __init__(self, settings, store, queue, poll: float = 2.0):
+    def __init__(self, settings, store, queue, poll: float = 2.0, events=None):
         from .jobs import Worker
         from .localdb import LocalDB
 
         self.db = LocalDB(store)
         self.store = store
-        self.worker = Worker(settings, self.db, queue)
+        self.worker = Worker(settings, self.db, queue, on_event=events.publish if events else None)
         self.poll = poll
+        self._warmed = float("-inf")
+        self._warm_lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -71,6 +76,27 @@ class Pipeline:
 
     def wake(self) -> None:
         self._wake.set()
+
+    def captured(self) -> None:
+        """A capture was queued for analysis: run it now, and wake a sleeping fine-tuned endpoint so
+        the batch's design.md calls don't each wait out a cold start."""
+        self.wake()
+        self.warm()
+
+    def warm(self, clock=time.monotonic) -> bool:
+        """Starts a warm-up ping in the background unless the endpoint is up, off or limited, or one
+        ran in the last REWARM_SECONDS. True when one was started."""
+        from . import llm
+
+        settings = self.worker.settings
+        if not settings.hf_ready or llm.endpoint_status(settings)["state"] in ("up", "off", "limited"):
+            return False
+        with self._warm_lock:
+            if clock() - self._warmed < REWARM_SECONDS:
+                return False
+            self._warmed = clock()
+        threading.Thread(target=lambda: llm.warm_up(settings), name="hf-warm-up", daemon=True).start()
+        return True
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._loop, name="pipeline", daemon=True)
@@ -107,6 +133,7 @@ class Pipeline:
     def _loop(self) -> None:
         from . import llm
 
+        self._warmed = time.monotonic()
         threading.Thread(target=lambda: llm.warm_up(self.worker.settings), name="hf-warm-up", daemon=True).start()
         last_sweep = float("-inf")
         while not self._stop.is_set():
@@ -125,17 +152,19 @@ class Pipeline:
 def create_app(settings, token: str, home: Path, *, pipeline: bool = True):
     from fastapi import FastAPI
 
-    from . import crash, metrics, tools_api, ui
+    from . import crash, metrics, network, tools_api, ui
     from .config import load_settings
     from .queue import open_queue
     from .store import LocalStore
-    from .sync import SyncService, mount
+    from .sync import Events, SyncService, mount
 
     app = FastAPI(title=f"{APP_NAME} desktop app", docs_url=None, redoc_url=None, openapi_url=None)
     store = LocalStore(str(home))
     queue = open_queue(settings)
     app.state.settings = settings
-    app.state.pipeline = Pipeline(settings, store, queue) if pipeline else None
+    events = Events()  # captures and finished jobs → the board page's live view (/ui/api/events)
+    app.state.events = events
+    app.state.pipeline = Pipeline(settings, store, queue, events=events) if pipeline else None
 
     @app.get("/health")
     def health() -> dict:
@@ -147,14 +176,17 @@ def create_app(settings, token: str, home: Path, *, pipeline: bool = True):
         app.state.settings = dataclasses.replace(fresh, local_home=str(home), local_store=True, job_store="sqlite",
                                                  job_db_path=settings.job_db_path)
         crash.configure(fresh.crash_report_url, fresh.crash_reports)
+        network.forget()  # another provider may live somewhere else
         if app.state.pipeline:
             app.state.pipeline.use(app.state.settings)
 
     # Every model call's token counts land in the daily `usage` table.
     metrics.add_sink(lambda r: store.record_usage(r.provider, r.model, r.task, r.input_tokens, r.output_tokens))
     wake = app.state.pipeline.wake if app.state.pipeline else None
-    mount(app, SyncService(store, settings, queue=queue, analyze=pipeline, on_queued=wake), token=token)
-    sessions = ui.mount(app, home=home, token=token, store=store, reload=reload, queue=queue, wake=wake)
+    captured = app.state.pipeline.captured if app.state.pipeline else None
+    app.state.sync = SyncService(store, settings, queue=queue, events=events, analyze=pipeline, on_queued=captured)
+    mount(app, app.state.sync, token=token)  # the board page's uploads go through it too (worker/ui_canvas.py)
+    sessions = ui.mount(app, home=home, token=token, store=store, reload=reload, queue=queue, wake=wake, events=events)
     tools_api.mount(app, token=token, sessions=sessions)  # Color and Font tools: /tools/*, /ui/api/tools/*
     app.state.store = store
     return app
@@ -222,8 +254,24 @@ def _register() -> None:
         log.warning("couldn't register with the browsers: %s", err)
 
 
+def _open_window_when_up(server, stop: threading.Event) -> None:
+    """Started from the Start menu with nothing running: once the server answers, launch a second copy,
+    which finds this one and opens the app window. The window lives in that process (it needs its
+    main thread), so closing it leaves the background app running, as at login."""
+    import subprocess
+
+    while not server.started:
+        if stop.wait(0.2):
+            return
+    command = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "worker", "app"]
+    try:
+        subprocess.Popen(command, close_fds=True)
+    except OSError as err:
+        log.warning("couldn't open the app window: %s", err)
+
+
 def main(argv: list[str] | None = None) -> int:
-    """argv: --background (start at login: never open the browser)."""
+    """argv: --background (start at login: never open the window)."""
     import uvicorn
 
     from . import crash, ui, updater
@@ -260,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
     cache.purge(settings)
     app.state.pipeline.start()
     server = uvicorn.Server(uvicorn.Config(app, log_config=None, log_level="warning", access_log=False))
+    if "--background" not in argv:
+        threading.Thread(target=_open_window_when_up, args=(server, stop), daemon=True).start()
     try:
         server.run(sockets=[sock])
     finally:

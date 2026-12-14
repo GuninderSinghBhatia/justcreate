@@ -40,6 +40,7 @@ from typing import Any, Callable, Literal
 from urllib.parse import urljoin, urlparse, urlsplit
 
 import anyio
+import httpcore
 import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -148,25 +149,47 @@ def _dimensions(data: bytes) -> tuple[int | None, int | None]:
         return None, None
 
 
-def _public(host: str, port: int) -> None:
+def _public(host: str, port: int) -> str:
     """Refuses a host that resolves to any loopback, private, link-local or otherwise non-public
-    address: a web page must not be able to point the app at the user's own network."""
+    address: a web page must not be able to point the app at the user's own network. Returns the
+    first address, which is the one to connect to (see _PinnedBackend)."""
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as err:
         raise Rejected(f"can't resolve {host}") from err
+    if not infos:
+        raise Rejected(f"can't resolve {host}")
     for info in infos:
         address = ipaddress.ip_address(info[4][0].split("%")[0])
         if not address.is_global:
             raise Rejected("image URL points at a local or private address")
+    return infos[0][4][0]
+
+
+class _PinnedBackend(httpcore.SyncBackend):
+    """Resolves and checks the name once, then connects to exactly that address: a name that
+    answers a public address to the check and 127.0.0.1 to the connect (DNS rebinding) never
+    reaches the user's machine. TLS still verifies the certificate against the name (httpcore
+    passes the URL's host as SNI / server_hostname, not the address)."""
+
+    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        address = _public(host, port)
+        return super().connect_tcp(address, port, timeout=timeout, local_address=local_address,
+                                   socket_options=socket_options)
+
+
+def _pinned_transport() -> httpx.HTTPTransport:
+    transport = httpx.HTTPTransport()
+    transport._pool._network_backend = _PinnedBackend()  # httpx has no public hook for this (0.28)
+    return transport
 
 
 def fetch_public(url: str, max_bytes: int, transport: httpx.BaseTransport | None = None) -> bytes:
     """GETs an image from a public address, following up to MAX_REDIRECTS redirects (each one
-    checked again), reading at most `max_bytes`. Remaining gap: the address is checked when the
-    name is resolved here, and httpx resolves it again to connect (DNS rebinding)."""
+    checked again), reading at most `max_bytes`. The connection goes to the address that passed the
+    check (_PinnedBackend), so DNS rebinding can't swap in a local one between check and connect."""
     with httpx.Client(timeout=FETCH_TIMEOUT, follow_redirects=False, headers={"Accept": "image/*"},
-                      transport=transport) as client:
+                      transport=transport or _pinned_transport()) as client:
         for _ in range(MAX_REDIRECTS + 1):
             parsed = urlparse(url)
             if parsed.scheme not in ("http", "https") or not parsed.hostname:

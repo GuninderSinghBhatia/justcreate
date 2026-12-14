@@ -111,6 +111,8 @@ def structured(settings: Settings, task: str, system: str, text: str, schema: ty
             if n == len(chain) - 1:
                 raise
             log.warning("%s (%s) failed, falling back to %s: %s", r.provider, r.model, chain[n + 1].provider, str(err)[:200])
+            if r.provider == "hf":
+                metrics.fallback(task, "hf", str(err))
     raise AssertionError("unreachable")
 
 
@@ -130,14 +132,22 @@ def markdown(settings: Settings, task: str, text: str, image: Image.Image | None
     `structured`; reasoning and a code fence around the reply are removed."""
     model = settings.hf_model or ""
     images = [image] if image is not None else None
-    cache_key = cache.key("hf", model, task, "", text, _Text, images, max_tokens)
+    penalty = settings.hf_repetition_penalty
+    # The penalty changes the reply, so it is part of the key (as the model name is).
+    cache_key = cache.key("hf", model if penalty == 1.0 else f"{model}@rp{penalty:g}", task, "", text, _Text, images, max_tokens)
     if (hit := cache.get(settings, cache_key, _Text)) is not None:
         log.info("%s answer for %s from the cache", task, model)
         return hit.text
     jpegs = [_jpeg(image, max_side)] if image is not None else []
 
     def call() -> str:
-        out = _hf_post(settings, model, "", text, jpegs, max_tokens, None, 0, on_text, temperature=temperature)
+        out = _hf_post(settings, model, "", text, jpegs, max_tokens, None, 0, on_text, temperature=temperature,
+                       repetition_penalty=penalty)
+        record = metrics.current()
+        if record is not None and record.finish_reason == "length":
+            # Cut off at the output cap (often a repetition loop): no complete document, so the
+            # caller's fallback writes it instead. Counted as `truncated` in metrics.
+            raise HFTruncated(f"HF model reply was cut off at {max_tokens} tokens ({model})")
         out = THINK.sub("", out).strip()
         if fenced := MD_FENCE.match(out):
             out = fenced.group(1).strip()
@@ -187,6 +197,49 @@ THINK = re.compile(r"<think>.*?(?:</think>|$)", re.S)
 FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 
 
+class HFTruncated(RuntimeError):
+    """The reply stopped at max_tokens (finish_reason "length"). Not retried: the same request
+    would run into the same cap."""
+
+
+_hf_template_kwargs = True  # False once the endpoint refused chat_template_kwargs (not vLLM / SGLang)
+_hf_refused: set[str] = set()  # optional request keys the endpoint refused (400/422 naming them); not sent again
+_status: dict = {"state": "off", "since": time.time(), "detail": ""}
+
+
+BUDGET_CODES = ("daily_budget_exceeded", "service_budget_exceeded")  # the gateway's 429 codes
+
+
+def endpoint_status(settings: Settings | None = None) -> dict:
+    """The HF endpoint as the UI shows it: off (not configured), warming (scaled to zero, starting),
+    up, down (last call failed), or limited (the gateway's daily budget is used up: `resets_at`, epoch
+    seconds, says when)."""
+    out = dict(_status)
+    if settings is not None and not (settings.llm_provider == "hf" and settings.hf_ready):
+        out = {"state": "off", "since": out["since"], "detail": ""}
+    if settings is not None:
+        out["model"] = settings.hf_model
+    return out
+
+
+def _set_status(state: str, detail: str = "") -> None:
+    if _status["state"] != state:
+        _status.update(state=state, since=time.time())
+    _status["detail"] = detail[:200]
+    if state != "limited":
+        _status.pop("resets_at", None)
+
+
+def _hf_failed(err: "HFError") -> None:
+    """Endpoint state after an error reply: a 429 for the daily budget is "limited until X", not down."""
+    if err.status == 429 and any(code in str(err) for code in BUDGET_CODES):
+        wait = reliability.retry_after(err)
+        _set_status("limited", "daily limit reached")
+        _status["resets_at"] = time.time() + (wait if wait is not None else 0)
+        return
+    _set_status("warming" if err.status == 503 else "down", str(err))
+
+
 class HFError(RuntimeError):
     def __init__(self, status: int, body: str, retry_after: str | None = None):
         # The status stays in the text: spec.failure_reason reads "429", "413" and so on from it.
@@ -233,7 +286,7 @@ def _hf(settings: Settings, model: str, task: str, system: str, text: str, schem
 
 def _hf_post(settings: Settings, model: str, system: str, text: str, jpegs: list[bytes], max_tokens: int,
              response_format: dict | None, ask: int = 0, on_text: Callable[[str], None] | None = None,
-             temperature: float = 0.3) -> str:
+             temperature: float = 0.3, repetition_penalty: float = 1.0) -> str:
     """`ask`: 1 when asking again after a reply that didn't parse; a new request, so a new key.
     With `on_text` the reply is streamed (SSE) and reported as it grows. An empty `system` sends
     no system message (the fine-tuned per-image model was trained without one)."""
@@ -252,21 +305,58 @@ def _hf_post(settings: Settings, model: str, system: str, text: str, jpegs: list
     }
     if response_format:
         body["response_format"] = response_format
+    if not settings.hf_thinking and _hf_template_kwargs:
+        # As in training and its eval: Qwen answers without a <think> block (vLLM / SGLang read this).
+        body["chat_template_kwargs"] = {"enable_thinking": False}
+    if repetition_penalty != 1.0 and "repetition_penalty" not in _hf_refused:
+        # vLLM / SGLang extra sampling parameter; keeps greedy-ish decoding out of repetition loops.
+        body["repetition_penalty"] = repetition_penalty
     # Same job + same request → same key on every retry (see reliability.idempotency_key).
     key = reliability.idempotency_key("hf", model, system, text, json.dumps(response_format or {}, sort_keys=True), str(ask))
     headers = {"Authorization": f"Bearer {settings.hf_api_key}", "Idempotency-Key": key}
-    if on_text:
-        return _hf_stream(client, f"{settings.hf_base_url}/chat/completions", {**body, "stream": True}, headers, model, on_text)
-    response = client.post(f"{settings.hf_base_url}/chat/completions", json=body, headers=headers)
-    if response.status_code >= 400:
-        raise HFError(response.status_code, response.text, response.headers.get("retry-after"))
+    try:
+        if on_text:
+            out = _hf_stream(client, f"{settings.hf_base_url}/chat/completions", {**body, "stream": True}, headers, model, on_text)
+            _set_status("up")
+            return out
+        response = client.post(f"{settings.hf_base_url}/chat/completions", json=body, headers=headers)
+        if response.status_code >= 400:
+            raise HFError(response.status_code, response.text, response.headers.get("retry-after"))
+    except HFError as err:
+        if _drop_template_kwargs(err, body):
+            return _hf_post(settings, model, system, text, jpegs, max_tokens, response_format, ask, on_text, temperature,
+                            repetition_penalty)
+        _hf_failed(err)
+        raise
+    except httpx.HTTPError as err:
+        _set_status("down", type(err).__name__)
+        raise
+    _set_status("up")
     reply = response.json()
     choice = (reply.get("choices") or [{}])[0]
+    metrics.finish_reason(choice.get("finish_reason"))
     out = (choice.get("message") or {}).get("content")
     _hf_usage(reply.get("usage"), system, text, out or "")
     if not out:
         raise RuntimeError(f"HF model returned no output ({model}, finish={choice.get('finish_reason')})")
     return out
+
+
+def _drop_template_kwargs(err: "HFError", body: dict) -> bool:
+    """An endpoint that refuses chat_template_kwargs (400/422 naming it): stop sending it for the
+    process. True when the request should be sent again without it."""
+    global _hf_template_kwargs
+    if err.status not in (400, 422):
+        return False
+    if "chat_template_kwargs" in body and "chat_template_kwargs" in str(err):
+        log.info("HF endpoint doesn't take chat_template_kwargs; no longer sending it")
+        _hf_template_kwargs = False
+        return True
+    if "repetition_penalty" in body and "repetition_penalty" in str(err):
+        log.info("HF endpoint doesn't take repetition_penalty; no longer sending it")
+        _hf_refused.add("repetition_penalty")
+        return True
+    return False
 
 
 def _hf_usage(usage: dict | None, system: str, text: str, out: str) -> None:
@@ -316,6 +406,7 @@ def _hf_stream(client: httpx.Client, url: str, body: dict, headers: dict, model:
                     log.exception("stream progress callback failed")
             finish = choice.get("finish_reason") or finish
     out = "".join(parts)
+    metrics.finish_reason(finish)
     messages = body.get("messages") or []
     system_part = messages[0].get("content", "") if len(messages) > 1 else ""
     _hf_usage(usage, json.dumps(system_part) if system_part else "",
@@ -342,6 +433,7 @@ def warm_up(settings: Settings, sleep=time.sleep, clock=time.monotonic) -> bool:
         return False
     deadline = clock() + settings.hf_warmup_seconds
     body = {"model": settings.hf_model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
+    _set_status("warming", "start-up ping")
     while True:
         started = clock()
         try:
@@ -349,15 +441,21 @@ def warm_up(settings: Settings, sleep=time.sleep, clock=time.monotonic) -> bool:
                                                headers={"Authorization": f"Bearer {settings.hf_api_key}"})
             if response.status_code < 400:
                 log.info("HF endpoint is up (%.1fs)", clock() - started)
+                _set_status("up")
                 return True
             err: Exception = HFError(response.status_code, response.text, response.headers.get("retry-after"))
         except httpx.HTTPError as exc:
             err = exc
+        if isinstance(err, HFError) and err.status == 429 and any(c in str(err) for c in BUDGET_CODES):
+            _hf_failed(err)  # used up for today: no point pinging until it resets
+            return False
         if not reliability.is_transient(err):
             log.warning("HF warm-up failed (not retrying): %s", str(err)[:200])
+            _set_status("down", str(err))
             return False
         if clock() >= deadline:
             log.warning("HF endpoint still not up after %.0fs: %s", settings.hf_warmup_seconds, str(err)[:200])
+            _set_status("down", str(err))
             return False
         log.info("HF endpoint warming up: %s", str(err)[:120])
         sleep(10)

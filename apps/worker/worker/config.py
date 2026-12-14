@@ -38,7 +38,7 @@ def _read_env_file(path: Path) -> dict[str, str]:
 
 
 # What the settings screen may save in settings.json (never a key or token: those go to the keychain).
-SETTINGS_KEYS = ("LLM_PROVIDER", "HF_BASE_URL", "HF_MODEL", "HF_IMAGES", "GATEWAY_URL", "GATEWAY_EMAIL",
+SETTINGS_KEYS = ("LLM_PROVIDER", "HF_BASE_URL", "HF_MODEL", "HF_IMAGES", "HF_TASKS", "GATEWAY_URL", "GATEWAY_EMAIL",
                  "CRASH_REPORTS")
 SETTINGS_FILE = "settings.json"
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
@@ -139,6 +139,18 @@ class Settings:
     # provider → (requests/min, tokens/min); 0 = no limit. From <PROVIDER>_RPM / <PROVIDER>_TPM.
     rate_limits: dict[str, tuple[int, int]] = field(default_factory=dict)
     hf_warmup_seconds: float = 300.0  # how long the start-up ping waits for a scaled-to-zero endpoint
+    # HF_MAX_TOKENS: output cap for a DESIGN.md from the fine-tuned model. Training targets run to ~2.5k
+    # tokens; runs capped at 3000 cut 13% of replies off, so the cap sits well above (the gateway clamps at 8192).
+    hf_max_tokens: int = 8192
+    # HF_THINKING=1: let Qwen think before answering. Off by default, as in training and its eval: each
+    # request asks for chat_template_kwargs {"enable_thinking": false}.
+    hf_thinking: bool = False
+    # HF_REPETITION_PENALTY: sent with DESIGN.md requests (vLLM's `repetition_penalty`; 1 = off). Greedy
+    # decoding of the v3 model looped on a third of the test rows until the token cap (training/out/eval).
+    hf_repetition_penalty: float = 1.05
+    # HF_TASKS: which tasks go to the HF model when LLM_PROVIDER=hf. The fine-tuned model was trained
+    # on "design" only (screenshot → DESIGN.md); "naming" and "spec" reach it zero-shot.
+    hf_tasks: tuple[str, ...] = ("naming", "spec", "design")
     # Job queue (worker/queue.py).
     job_store: str = "supabase"  # JOB_STORE: "supabase" (the web app's jobs table) or "sqlite" (local file)
     job_db_path: str = str(Path.home() / "JustCreate" / "jobs.db")
@@ -196,7 +208,7 @@ class Settings:
     def provider_for(self, task: str) -> str | None:
         """"analysis" → provider. "naming" / "spec" → "hf" when LLM_PROVIDER=hf and the endpoint is
         fully configured (else the same fallback as analysis)."""
-        if task != "analysis" and self.llm_provider == "hf" and self.hf_ready:
+        if task != "analysis" and task in self.hf_tasks and self.llm_provider == "hf" and self.hf_ready:
             return "hf"
         return self.provider
 
@@ -249,6 +261,11 @@ def load_settings(require_supabase: bool = True, desktop: bool = False) -> Setti
         rate_limits={p: (int(env.get(f"{p.upper()}_RPM", "0")), int(env.get(f"{p.upper()}_TPM", "0")))
                      for p in PROVIDERS if env.get(f"{p.upper()}_RPM") or env.get(f"{p.upper()}_TPM")},
         hf_warmup_seconds=float(env.get("HF_WARMUP_SECONDS", "300")),
+        hf_max_tokens=max(256, int(env.get("HF_MAX_TOKENS", "8192"))),
+        hf_thinking=env.get("HF_THINKING", "").strip().lower() in ("1", "true", "yes"),
+        hf_repetition_penalty=max(1.0, float(env.get("HF_REPETITION_PENALTY") or "1.05")),
+        hf_tasks=tuple(t for t in (x.strip().lower() for x in env.get("HF_TASKS", "naming,spec,design").split(","))
+                       if t in ("naming", "spec", "design")),
         job_store=(env.get("JOB_STORE") or "supabase").strip().lower(),
         job_db_path=env.get("JOB_DB_PATH") or str(Path.home() / "JustCreate" / "jobs.db"),
         queue_max_pending=int(env.get("QUEUE_MAX_PENDING", "200")),

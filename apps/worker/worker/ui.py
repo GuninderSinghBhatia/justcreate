@@ -4,7 +4,7 @@ keys in the OS keychain, crash reports), metrics and the log viewer.
 
 Who may open it: only something that can read <JUSTCREATE_HOME>/app.json. `JustCreate.exe` (the
 Start menu entry) run while the app is running posts the app.json token to POST /ui/session, gets a
-one-time code (60 s) and opens the browser at /ui/open?code=…, which sets an HttpOnly,
+one-time code (60 s) and opens /ui/open?code=… in the app window (the browser without one), which sets an HttpOnly,
 SameSite=Strict session cookie. Every API call also needs a loopback Host header (DNS rebinding) and
 the X-JustCreate-UI header (a cross-site page can't send it without a CORS preflight this app never
 answers). Keys are write-only here: the page only ever sees their last 4 characters.
@@ -16,6 +16,7 @@ import hmac
 import logging
 import platform
 import secrets
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -123,7 +124,7 @@ def normalise_gateway(url: str) -> str:
 
 def mount(app: Any, *, home: Path, token: str, store=None, reload: Callable[[], Any] | None = None,
           sessions: Sessions | None = None, http: httpx.Client | None = None, queue=None,
-          wake: Callable[[], None] | None = None) -> Sessions:
+          wake: Callable[[], None] | None = None, events=None) -> Sessions:
     """Adds /ui/* to the desktop app. `reload` is called after a settings change (re-reads them)."""
     sessions = sessions or Sessions()
     log_file = home / "logs" / "app.log"
@@ -152,7 +153,11 @@ def mount(app: Any, *, home: Path, token: str, store=None, reload: Callable[[], 
     if store is not None and queue is not None:
         from . import ui_board
 
-        ui_board.mount(app, store=store, queue=queue, signed_in=signed_in, cookie_ok=cookie_ok, headers=HEADERS, wake=wake)
+        ui_board.mount(app, store=store, queue=queue, signed_in=signed_in, cookie_ok=cookie_ok, headers=HEADERS, wake=wake,
+                       events=events)
+        from . import ui_canvas
+
+        ui_canvas.mount(app, store=store, queue=queue, signed_in=signed_in, cookie_ok=cookie_ok, headers=HEADERS, wake=wake)
 
     @app.post("/ui/session")
     def new_session(request: Request) -> dict:
@@ -169,7 +174,9 @@ def mount(app: Any, *, home: Path, token: str, store=None, reload: Callable[[], 
         if session is None:
             return HTMLResponse(_page("This link has expired. Open JustCreate again from the Start menu."), 403,
                                 headers=HEADERS)
-        response = RedirectResponse("/ui/", status_code=303, headers=HEADERS)
+        # The board (worker/ui_canvas.py) when it's built; settings, metrics and logs stay on /ui/.
+        start = "/ui/board" if store is not None and (ui_canvas_dir() / "index.html").exists() else "/ui/"
+        response = RedirectResponse(start, status_code=303, headers=HEADERS)
         response.set_cookie(COOKIE, session, httponly=True, samesite="strict", path="/ui")
         return response
 
@@ -336,13 +343,61 @@ async def _thread(fn, *args):
     return await anyio.to_thread.run_sync(lambda: fn(*args))
 
 
+def ui_canvas_dir() -> Path:
+    from .ui_canvas import APP_DIR
+
+    return APP_DIR
+
+
 def _page(message: str) -> str:
     return (f"<!doctype html><meta charset=utf-8><title>{APP_NAME}</title>"
             f"<link rel=stylesheet href=/ui/style.css><main class=empty><h1>{APP_NAME}</h1><p>{message}</p></main>")
 
 
+def _repaint(window: Any) -> None:
+    """WebView2 in pywebview's window stays blank white after a minimize and restore until the
+    control is shown again: hide and show it (on the window's UI thread)."""
+    try:
+        from System import Action  # pythonnet, which pywebview uses on Windows
+
+        form = window.native
+        view = getattr(form, "webview", None)
+        if view is None:
+            return
+
+        def nudge() -> None:
+            view.Visible = False
+            view.Visible = True
+
+        form.Invoke(Action(nudge))
+    except Exception as err:  # noqa: BLE001 - cosmetic: never take the window down over it
+        log.warning("couldn't repaint the app window: %s", err)
+
+
+def open_window(url: str) -> bool:
+    """Shows `url` in the app's own window (pywebview: WebView2 on Windows, WebKit on macOS) and
+    returns when it is closed. False when there is no window toolkit (Linux, or WebView2 missing):
+    the caller opens the browser instead."""
+    try:
+        import webview
+    except ImportError:
+        return False
+    try:
+        webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True  # store links etc. go to the browser
+        window = webview.create_window(APP_NAME, url, width=1360, height=880, min_size=(900, 600))
+        if sys.platform == "win32":
+            window.events.restored += lambda: _repaint(window)
+        # private_mode: nothing kept between launches; every launch gets a new one-time link anyway.
+        webview.start(gui="edgechromium" if sys.platform == "win32" else None, private_mode=True)
+        return True
+    except Exception as err:  # noqa: BLE001 - no WebView2 runtime etc.: the browser still works
+        log.warning("couldn't open the app window, using the browser: %s", err)
+        return False
+
+
 def open_in_browser(info: dict, opener: Callable[[str], Any] | None = None) -> bool:
-    """For a second launch: asks the running app (app.json `info`) for a one-time link, opens it."""
+    """For a second launch: asks the running app (app.json `info`) for a one-time link and opens it
+    in the app's own window (open_window), or in the browser when there is none."""
     import webbrowser
 
     base = f"http://127.0.0.1:{info['port']}"
@@ -354,5 +409,8 @@ def open_in_browser(info: dict, opener: Callable[[str], Any] | None = None) -> b
     except (httpx.HTTPError, ValueError, KeyError) as err:
         log.warning("couldn't open the settings page: %s", type(err).__name__)
         return False
-    (opener or webbrowser.open)(base + path)
+    if opener is not None:
+        opener(base + path)
+    elif not open_window(base + path):
+        webbrowser.open(base + path)
     return True

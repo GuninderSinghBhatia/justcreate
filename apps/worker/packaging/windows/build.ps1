@@ -16,6 +16,13 @@ $version = (uv run python -c "from worker.version import APP_VERSION; print(APP_
 Write-Host "JustCreate $version"
 if (-not $env:CHROME_EXTENSION_ID) { Write-Warning 'CHROME_EXTENSION_ID is not set: the installed host will refuse every extension' }
 
+# The canvas board page (apps/desktop-board → worker/ui_board_app), bundled by the spec.
+Push-Location (Join-Path $root '..\..')
+try {
+  npm run build -w desktop-board
+  if ($LASTEXITCODE) { throw 'building the board page failed' }
+} finally { Pop-Location }
+
 uv run --with 'pyinstaller>=6.10,<7' pyinstaller packaging/justcreate.spec --noconfirm --distpath build/dist --workpath build/work
 if ($LASTEXITCODE) { throw 'PyInstaller failed' }
 $bundle = Join-Path $root 'build\dist\JustCreate'

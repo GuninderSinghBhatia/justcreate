@@ -20,10 +20,14 @@
     uv run python -m worker measure-image <file>   # colours + fonts measured from pixels, as JSON
     uv run python -m worker measure <file> [--dom measured.json] [--no-fonts] [--prompt]
                                        # measure(): the Measured JSON the model is given (or its prompt text)
+    uv run python -m worker hf-check   # the fine-tuned model's endpoint: warm-up, DESIGN.md, SpecSections JSON
+    uv run python -m worker compare-models [--images 20] [--clusters 20] [--out folder] [--fresh]
+                                       # local images / clusters through the fine-tuned and the current model
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sys
@@ -310,7 +314,7 @@ def register() -> None:
 
 
 def open_settings() -> None:
-    """Opens the running desktop app's page (settings, metrics, logs) in the browser."""
+    """Opens the running desktop app's page (settings, metrics, logs) in the app window."""
     from pathlib import Path
 
     from .desktop import already_running
@@ -418,11 +422,45 @@ def measure_reference() -> None:
         print(json.dumps({**m.model_dump(), "seconds": round(time.monotonic() - started, 2)}, indent=2, ensure_ascii=False))
 
 
+def hf_check() -> None:
+    """COLOR_FONT_TOOLS.md §19 smoke test, with the desktop app's settings (settings.json + keychain)."""
+    from . import hf_rollout
+
+    settings = load_settings(require_supabase=False, desktop=True)
+    raise SystemExit(0 if hf_rollout.check(settings) else 1)
+
+
+def compare_models() -> None:
+    """§18.9: the same local images and clusters through both models; writes compare.html."""
+    import argparse
+    from pathlib import Path
+
+    from . import hf_rollout
+    from .localdb import LOCAL_USER, LocalDB
+    from .store import LocalStore
+
+    p = argparse.ArgumentParser(prog="python -m worker compare-models")
+    p.add_argument("--images", type=int, default=20, help="images (one per board in turn)")
+    p.add_argument("--clusters", type=int, default=20, help="clusters (kept first), 0 = none")
+    p.add_argument("--out", default="model-compare", help="output folder")
+    p.add_argument("--fresh", action="store_true", help="don't reuse cached model answers")
+    args = p.parse_args(sys.argv[2:])
+    settings = load_settings(require_supabase=False, desktop=True)
+    store = LocalStore(settings.local_home)
+    try:
+        summary = hf_rollout.compare(settings, LocalDB(store), LOCAL_USER, images=args.images, clusters=args.clusters,
+                                     out_dir=Path(args.out), fresh=args.fresh)
+    finally:
+        store.close()
+    print(json.dumps(summary, indent=1))
+    print(f"side by side: {Path(args.out).resolve() / 'compare.html'}")
+
+
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else "serve"
     local = {"app": desktop_app, "native-host": native_host, "register": register, "unregister": register,
              "settings": open_settings, "keys": keys, "logs": show_logs, "measure-image": measure_image,
-             "measure": measure_reference}
+             "measure": measure_reference, "hf-check": hf_check, "compare-models": compare_models}
     if command == "cluster-eval":  # Supabase, or the local store with --local
         cluster_eval()
         raise SystemExit(0)

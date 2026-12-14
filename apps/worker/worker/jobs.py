@@ -12,12 +12,13 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from typing import Callable
 from urllib.parse import urlparse
 
 import numpy as np
 from PIL import Image
 
-from . import design, logs, measure, metrics, refine, reliability, vision
+from . import design, logs, measure, metrics, network, refine, reliability, vision
 from .cluster import (
     LEGACY_WEIGHTS,
     SIM_WEIGHTS,
@@ -77,10 +78,12 @@ class Defer(Exception):
 
 
 class Worker:
-    def __init__(self, settings: Settings, db: Supabase, queue: JobQueue | None = None):
+    def __init__(self, settings: Settings, db: Supabase, queue: JobQueue | None = None,
+                 on_event: Callable[[dict], None] | None = None):
         self.settings = settings
         self.db = db
         self.queue = queue or open_queue(settings, db)
+        self.on_event = on_event  # the desktop app's live board: {"type": "job.finished", ...}
 
     # ---------- loop ----------
 
@@ -169,9 +172,26 @@ class Worker:
         finally:
             stop.set()
 
+    def _announce(self, job: dict, status: str) -> None:
+        if self.on_event is None:
+            return
+        try:
+            self.on_event({"type": "job.finished", "kind": job["kind"], "status": status,
+                           "board_id": job.get("board_id"), "reference_id": job.get("reference_id")})
+        except Exception:  # noqa: BLE001 - the live view is a nicety
+            log.warning("job event for %s not sent", job["id"])
+
+    def _need_network(self, task: str) -> None:
+        """The desktop app (local store) waits for the network instead of writing a draft or failing
+        when a model call can't go out: capture, measure and clustering need none."""
+        if self.settings.local_store and not network.online(self.settings, task):
+            raise Defer(network.WAITING, network.WAIT_SECONDS)
+
     def _run_once(self, job: dict) -> None:
         started = time.monotonic()
         try:
+            if job["kind"] in ("spec", "design"):
+                self._need_network(job["kind"])
             if job["kind"] == "analyze":
                 self.analyze(job["user_id"], job["reference_id"])
                 if self.settings.auto_design:
@@ -189,15 +209,20 @@ class Worker:
             elif job["kind"] == "design":
                 self.design(job["user_id"], job["reference_id"], job.get("params") or {}, progress=self._progress(job))
             self._finish(job, {"status": "done", "error": None})
+            self._announce(job, "done")
             metrics.job_done(job["kind"], True, time.monotonic() - started)
             log.info("job %s %s done", job["kind"], job["id"])
         except Defer as wait:
             # Not a failure: put it back without using up an attempt.
-            self._finish(job, {
+            values = {
                 "status": "pending",
                 "attempts": max(0, job["attempts"] - 1),
                 "run_after": (datetime.now(timezone.utc) + timedelta(seconds=wait.seconds)).isoformat(),
-            })
+            }
+            if str(wait) == network.WAITING:
+                values["error"] = network.WAITING  # the job panel says why it waits
+            self._finish(job, values)
+            self._announce(job, "pending")
             log.info("job %s %s deferred: %s", job["kind"], job["id"], wait)
         except Exception as err:  # noqa: BLE001 - one bad job must not stop the worker
             metrics.job_done(job["kind"], False, time.monotonic() - started)
@@ -212,6 +237,7 @@ class Worker:
                 "error": str(err)[:1000],
                 "run_after": retry_at.isoformat(),
             })
+            self._announce(job, "failed" if final else "pending")
 
     # ---------- analyze ----------
 
@@ -410,26 +436,18 @@ class Worker:
         Waits for the image's analysis, whose measurements it reuses (no second OCR)."""
         if self.queue.has_open("analyze", [reference_id]):
             raise Defer("the image is still being analysed", seconds=15)
-        rows = self.db.select("references", {"id": f"eq.{reference_id}", "user_id": f"eq.{user_id}", "select": "*"})
-        if not rows:
+        loaded = design_input(self.settings, self.db, user_id, reference_id)
+        if loaded is None:
             return
-        ref = rows[0]
-        meta = ref.get("metadata") or {}
-        image = None
-        path = owned_path(ref.get("file_path"), user_id) or owned_path(ref.get("thumbnail_path"), user_id)
-        if path:
-            image = _open(self.db.download(path))
-        analysis = self.db.select("analyses", {"reference_id": f"eq.{reference_id}", "select": "observed", "limit": "1"})
-        measured = measure.parse(((analysis[0].get("observed") or {}).get("measured")) if analysis else None)
-        if measured is None:
-            measured = measure.measure(image, meta.get("measured"), fonts=self.settings.measure_fonts)
-        context = {"title": ref.get("title"), "host": urlparse(ref.get("page_url") or ref.get("source_url") or "").hostname}
+        image, measured, context = loaded
         fresh = _fresh(params, reference_id)
         with fresh:
-            markdown, model, kind = design.write(self.settings, image, measured, context=context, progress=progress)
+            markdown, model, kind, fallback_from = design.write(self.settings, image, measured, context=context, progress=progress)
         self.db.insert("image_designs", {"reference_id": reference_id, "user_id": user_id, "markdown": markdown,
-                                         "model": model, "kind": kind, "updated_at": _now()}, upsert_on="reference_id")
-        log.info("DESIGN.md for %s written (%s, %s)", reference_id, kind, model)
+                                         "model": model, "kind": kind, "fallback_from": fallback_from,
+                                         "updated_at": _now()}, upsert_on="reference_id")
+        log.info("DESIGN.md for %s written (%s, %s%s)", reference_id, kind, model,
+                 f", fallback from {fallback_from}" if fallback_from else "")
 
     # ---------- cluster ----------
 
@@ -697,6 +715,28 @@ def _fresh(params: dict, salt: str):
 
     return cache.fresh(f"design:{salt}:{params.get('nonce', '')}") if params.get("fresh") else contextlib.nullcontext()
 
+
+
+def design_input(settings: Settings, db, user_id: str, reference_id: str):
+    """(image, measured, context) for one reference's DESIGN.md, or None when it is gone. Reuses the
+    analysis' measurements (no second OCR). Also used by `python -m worker compare-models`."""
+    rows = db.select("references", {"id": f"eq.{reference_id}", "user_id": f"eq.{user_id}", "select": "*"})
+    if not rows:
+        return None
+    ref = rows[0]
+    meta = ref.get("metadata") or {}
+    image = None
+    path = owned_path(ref.get("file_path"), user_id) or owned_path(ref.get("thumbnail_path"), user_id)
+    if path:
+        image = _open(db.download(path))
+    analysis = db.select("analyses", {"reference_id": f"eq.{reference_id}", "select": "observed", "limit": "1"})
+    measured = measure.parse(((analysis[0].get("observed") or {}).get("measured")) if analysis else None)
+    if measured is None:
+        measured = measure.measure(image, meta.get("measured"), fonts=settings.measure_fonts)
+    page = ref.get("page_url") or ref.get("source_url") or ""
+    # The prompt names the site and its website (as in training); the raw DOM adds nav/button styles.
+    context = {"title": ref.get("title"), "host": urlparse(page).hostname, "url": page, "dom": meta.get("measured")}
+    return image, measured, context
 
 def _open(raw: bytes) -> Image.Image | None:
     try:

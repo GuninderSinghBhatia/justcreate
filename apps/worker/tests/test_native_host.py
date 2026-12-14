@@ -377,3 +377,62 @@ def test_forward_tool_explains_what_went_wrong(tmp_path):
     for response, words in ((httpx.Response(404), "Update"), (httpx.Response(400, json={"error": "not an image"}), "not an image")):
         with httpx.Client(transport=httpx.MockTransport(lambda r, resp=response: resp)) as client:
             assert words in nh.forward_tool(tool_message(), home=tmp_path, client=client)["error"]
+
+
+# ---------- start the app (Part 4 §23.7) ----------
+
+def test_start_app_message_replies_with_the_outcome():
+    host = nh.Host(Recorder(), app_running=lambda: False, starter=lambda: (True, None))
+    assert host.handle({"type": "start_app", "id": "s1"}) == {"type": "start_app_result", "id": "s1", "ok": True}
+    host = nh.Host(Recorder(), app_running=lambda: False, starter=lambda: (False, "nope"))
+    assert host.handle({"type": "start_app", "id": "s2"}) == {"type": "start_app_result", "id": "s2", "ok": False,
+                                                                "error": "nope"}
+
+
+def test_start_app_does_nothing_when_the_app_answers():
+    ran = []
+    assert nh.start_app(answering=lambda: True, command=lambda: ["x"], run=ran.append) == (True, None)
+    assert ran == []
+
+
+def test_start_app_launches_and_waits_until_it_answers():
+    ran, calls = [], iter([False, False, False, True])
+    ok, error = nh.start_app(answering=lambda: next(calls), command=lambda: ["app", "--background"],
+                             run=ran.append, sleep=lambda s: None)
+    assert (ok, error) == (True, None) and ran == [["app", "--background"]]
+
+
+def test_start_app_reports_not_installed_and_never_answering():
+    assert nh.start_app(answering=lambda: False, command=lambda: None, run=lambda c: None)[0] is False
+    ok, error = nh.start_app(answering=lambda: False, command=lambda: ["app"], run=lambda c: None,
+                             wait=0.01, sleep=lambda s: None)
+    assert ok is False and "isn't answering" in error
+
+    def boom(cmd):
+        raise OSError("denied")
+    assert nh.start_app(answering=lambda: False, command=lambda: ["app"], run=boom)[1] == \
+        "The JustCreate app couldn't be started."
+
+
+def test_app_running_needs_health_not_just_app_json(tmp_path):
+    (tmp_path / nh.APP_FILE).write_text(json.dumps({"port": 9, "token": "t", "pid": 1}), "utf-8")
+    assert nh.read_app_info(tmp_path) is not None
+    assert nh.app_answering(tmp_path, timeout=0.5) is False  # a crashed app left app.json behind
+
+
+def test_app_answering_true_for_the_running_app(app_server):
+    home, _port, _app = app_server
+    assert nh.app_answering(home) is True
+
+
+def test_dev_app_command_runs_this_checkout():
+    cmd = nh.app_command()
+    assert cmd[1:] == ["-m", "worker", "app", "--background"]
+
+
+def test_status_message_rechecks_the_app():
+    up = [False]
+    host = nh.Host(Recorder(), app_running=lambda: up[0])
+    assert host.handle({"type": "status", "id": "q1"}) == {"type": "status_result", "id": "q1", "app_running": False}
+    up[0] = True
+    assert host.handle({"type": "status", "id": "q2"})["app_running"] is True

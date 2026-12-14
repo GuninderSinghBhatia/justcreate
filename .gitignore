@@ -17,3 +17,7 @@ __pycache__/
 
 # dataset rebuild output (renders, built dataset)
 training/out/
+apps/worker/worker/ui_board_app/
+
+# Unsloth compile caches (written wherever training/eval runs)
+unsloth_compiled_cache/

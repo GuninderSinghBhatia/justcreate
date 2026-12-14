@@ -1,6 +1,8 @@
 // Browser end-to-end: the built extension in Playwright's Chromium → the real native host → the real
 // desktop app → the library on disk. The spec's integration cases: large image, app closed, app
-// reopened, duplicate image; plus the toolbar badge in each state.
+// reopened, duplicate image; plus the toolbar badge in each state. Part 4 §23.7: the app closed behind a
+// working host (○, the popup says so), "Start the app" from the popup, and the first run after install
+// switching captures to the desktop app on its own.
 //
 //   npm run build -w extension                       (once: apps/extension/.output/chrome-mv3)
 //   cd e2e/browser && npm install && npx playwright install chromium
@@ -79,6 +81,14 @@ const answers = (port) => new Promise((resolve) => {
   const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: 1000 }, (res) => { res.resume(); resolve(true); });
   req.on('error', () => resolve(false)).on('timeout', () => { req.destroy(); resolve(false); });
 });
+// An app the host started (popup "Start the app"): not our child, so stopped by its pid in app.json.
+function killStartedApp() {
+  let pid = null;
+  try { pid = JSON.parse(fs.readFileSync(path.join(home, 'app.json'), 'utf8')).pid; } catch {}
+  if (!pid) return;
+  try { WIN ? execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' }) : process.kill(pid, 'SIGTERM'); } catch {}
+  fs.rmSync(path.join(home, 'app.json'), { force: true });
+}
 async function stopApp() {
   if (!app) return;
   let port = null;
@@ -122,10 +132,10 @@ function unregisterHost() {
 }
 
 // ---------- browser helpers ----------
-async function launch(extId) {
+async function launch(extId, profile = userDir) {
   const env = { ...process.env, JUSTCREATE_HOME: home };
   if (extId) env.JUSTCREATE_EXTENSION_IDS = extId; // the host refuses any other caller
-  const ctx = await chromium.launchPersistentContext(userDir, {
+  const ctx = await chromium.launchPersistentContext(profile, {
     headless: false, env, args: [`--disable-extensions-except=${EXT_DIR}`, `--load-extension=${EXT_DIR}`],
   });
   const sw = ctx.serviceWorkers()[0] ?? await ctx.waitForEvent('serviceworker');
@@ -178,13 +188,38 @@ try {
   await sleep(6000);
   check('the same image again stores nothing new (duplicate)', libraryCount() === before, `${before} → ${libraryCount()}`);
   check('…and nothing is left queued', (await badge(sw)).text === '●', JSON.stringify(await badge(sw)));
+
+  // ---------- Part 4 §23.7 ----------
+  await stopApp();
+  // popup.html in a tab of its own (Playwright can't reach the toolbar popup).
+  const popup = await ctx.newPage();
+  popup.on('pageerror', (err) => console.error('popup error:', err.message));
+  await popup.goto(`chrome-extension://${extId}/popup.html`);
+  const statusText = () => popup.textContent('#desktop-status').then((t) => t ?? '');
+  check('popup says the app is closed (not "connected")', await waitFor(async () => /closed/.test(await statusText()), 15000), await statusText());
+  check('badge ○ while the app is closed', await waitFor(async () => (await badge(sw)).text === '○', 10000), JSON.stringify(await badge(sw)));
+  check('popup offers "Start the app"', await popup.isVisible('#start-app'));
+  await popup.click('#start-app');
+  check('"Start the app" starts it through the host', await waitFor(() => appToken() !== null, 60000));
+  check('…badge back to ●', await waitFor(async () => (await badge(sw)).text === '●', 60000), JSON.stringify(await badge(sw)));
+  check('…and the popup says connected', await waitFor(async () => /connected/i.test(await statusText()), 60000), await statusText());
+  await popup.close();
   await ctx.close();
+
+  // First run in a fresh profile, host registered: no settings touched by the test.
+  const fresh = await launch(extId, path.join(work, 'profile-first-run'));
+  const target = () => fresh.sw.evaluate(async () => (await chrome.storage.local.get('settings')).settings?.target);
+  check('first run with the app installed: captures go to the desktop app', await waitFor(async () => (await target()) === 'desktop', 30000),
+    String(await target()));
+  check('…badge ●', await waitFor(async () => (await badge(fresh.sw)).text === '●', 15000), JSON.stringify(await badge(fresh.sw)));
+  await fresh.ctx.close();
 } catch (err) {
   console.error(err);
   results.push(['script', false]);
 } finally {
   unregisterHost();
   await stopApp();
+  killStartedApp();
   server.close();
   try { fs.rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 }); } catch {}
   const failed = results.filter(([, ok]) => !ok).length;

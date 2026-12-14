@@ -525,3 +525,32 @@ def test_open_in_browser_asks_the_running_app_for_a_link(monkeypatch):
     opened = []
     assert ui.open_in_browser({"port": 4321, "token": "tok"}, opener=opened.append)
     assert opened == ["http://127.0.0.1:4321/ui/open?code=abc"]
+
+
+def test_open_in_browser_uses_the_app_window_and_falls_back_to_the_browser(monkeypatch):
+    import webbrowser
+
+    from worker import ui
+
+    def fake_post(url, headers, timeout, trust_env):
+        return httpx.Response(200, json={"path": "/ui/open?code=abc"}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(ui.httpx, "post", fake_post)
+    windows, browser = [], []
+    monkeypatch.setattr(webbrowser, "open", browser.append)
+    monkeypatch.setattr(ui, "open_window", lambda url: windows.append(url) or True)
+    assert ui.open_in_browser({"port": 4321, "token": "tok"})
+    assert windows == ["http://127.0.0.1:4321/ui/open?code=abc"] and browser == []
+
+    monkeypatch.setattr(ui, "open_window", lambda url: False)  # Linux, or no WebView2 runtime
+    assert ui.open_in_browser({"port": 4321, "token": "tok"})
+    assert browser == ["http://127.0.0.1:4321/ui/open?code=abc"]
+
+
+def test_open_window_without_a_toolkit_says_so(monkeypatch):
+    import sys
+
+    from worker import ui
+
+    monkeypatch.setitem(sys.modules, "webview", None)  # import fails
+    assert ui.open_window("http://127.0.0.1:1/ui/") is False

@@ -1,43 +1,38 @@
 """A DESIGN.md for one saved image: the fine-tuned per-image model (build spec §3.14).
 
-    markdown, model, kind = design.write(settings, image, measured, progress=…)
+    written = design.write(settings, image, measured, context=…, progress=…)
+    written.markdown, written.model, written.kind, written.fallback_from
 
-Input, exactly as in training (training/align.py prompt_for, training/sft_data.py messages): one user
-turn with the screenshot, then INSTRUCTION + measure.prompt_block(measured). No system prompt. The
-model copies the measured values into the front matter and writes the taste.
+Input, exactly as the v3 model was trained (worker/model_prompt.py, COLOR_FONT_TOOLS.md §18.4): one
+user turn with the screenshot (top of the page, longest side 768 px), then the v3 prompt with the
+measured values. No system prompt, thinking off. The model copies the measured values into the front
+matter and writes the taste.
 
 Order: the fine-tuned model on the HF endpoint / gateway (LLM_PROVIDER=hf), then the current online
-provider's vision model with the same instruction (D4), then a draft built by code from the measured
-values alone ("draft"), so a capture always gets a DESIGN.md.
+provider's vision model with the same prompt (D4), then a draft built by code from the measured
+values alone ("draft"), so a capture always gets a DESIGN.md. When the fine-tuned model was tried and
+another model wrote the document, `fallback_from` says so (stored with the document, counted in
+metrics) so we can see how often it happens.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Callable
+import re
+from typing import Callable, NamedTuple
 
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from . import llm, measure
+from . import llm, measure, metrics, model_prompt
 from .config import Settings
 from .llm import Route
 from .measure import Measured
 
 log = logging.getLogger(__name__)
 TASK = "design"
-MAX_TOKENS = 4096
-WIDTH = 768  # training screenshots are 768 px wide
-MAX_SIDE = 1280
-
-# Same words as training/align.py INSTRUCTION (tests/test_design.py checks they stay the same).
-INSTRUCTION = (
-    "Look at this website screenshot and write its DESIGN.md: YAML front matter with name, website, "
-    "design_language, description, colors, typography, rounded and spacing tokens, followed by the sections "
-    "Overview, Colors, Typography, Layout, Shapes & Depth, Components and Do's and Don'ts. Put the measured "
-    "values below into the front matter exactly as given (colour roles, fonts, rounded and spacing scales); "
-    "describe mood, style, layout, hierarchy and design language from the screenshot."
-)
+MAX_SIDE = 768  # training (and its eval) capped the screenshot's longest side at 768 px
+PAGE_RATIO = 2000 / 1024  # training screenshots: the top 2000 px of a page 1024 px wide
 FALLBACK_SYSTEM = (
     "You write DESIGN.md files: a design system description of one website screenshot, for coding agents. "
     "Reply with the markdown document in the `markdown` field: YAML front matter between --- lines, then the "
@@ -49,16 +44,24 @@ class DesignDoc(BaseModel):
     markdown: str = Field(description="The whole DESIGN.md: YAML front matter, then the sections")
 
 
-def prompt(measured: Measured | dict | None) -> str:
-    block = measure.prompt_block(measured)
-    return f"{INSTRUCTION}\n\n{block}" if block else INSTRUCTION
+class Written(NamedTuple):
+    markdown: str
+    model: str
+    kind: str  # "generated" | "draft"
+    fallback_from: str | None = None  # "hf" when the fine-tuned model failed and another model wrote it
+
+
+def prompt(measured: Measured | dict | None, context: dict | None = None) -> str:
+    """The v3 training prompt: site name + website from the page, the measured values in the dataset's shape."""
+    name, website = model_prompt.site(context)
+    return model_prompt.prompt(model_prompt.to_v3(measured, (context or {}).get("dom")), name, website)
 
 
 def model_image(image: Image.Image) -> Image.Image:
-    """As in training: at most 768 px wide, the longer side capped (tall pages cost vision tokens)."""
+    """As in training: the top of a tall page (1024:2000 at most), longest side 768 px."""
     img = image.convert("RGB")
-    if img.width > WIDTH:
-        img = img.resize((WIDTH, max(1, round(img.height * WIDTH / img.width))), Image.LANCZOS)
+    if img.height > img.width * PAGE_RATIO:
+        img = img.crop((0, 0, img.width, round(img.width * PAGE_RATIO)))
     if max(img.size) > MAX_SIDE:
         img.thumbnail((MAX_SIDE, MAX_SIDE), Image.LANCZOS)
     return img
@@ -75,22 +78,27 @@ def routes(settings: Settings) -> list[Route]:
 
 
 def write(settings: Settings, image: Image.Image | None, measured: Measured | dict | None, *,
-          context: dict | None = None, progress: Callable[[str], None] | None = None) -> tuple[str, str, str]:
-    """(markdown, model, kind): kind "generated" from a model, "draft" from the measured values only."""
-    text = prompt(measured)
+          context: dict | None = None, progress: Callable[[str], None] | None = None) -> Written:
+    """kind "generated" from a model, "draft" from the measured values only."""
+    text = prompt(measured, context)
     picture = model_image(image) if image is not None else None
+    failed: str | None = None
     for route in routes(settings):
         try:
             if route.provider == "hf":
-                out = llm.markdown(settings, TASK, text, picture, max_tokens=MAX_TOKENS, max_side=MAX_SIDE, on_text=progress)
+                out = llm.markdown(settings, TASK, text, picture, max_tokens=settings.hf_max_tokens,
+                                   max_side=MAX_SIDE, on_text=progress)
             else:
                 extra = _context(context)
                 out = llm.structured(settings, TASK, FALLBACK_SYSTEM, f"{text}\n\n{extra}".strip(), DesignDoc,
                                      [picture] if picture is not None else None, route=route).markdown
-            return clean(out, measured), route.model, "generated"
-        except Exception as err:  # noqa: BLE001 - outage / quota: the next one may manage
+            return Written(clean(out, measured), route.model, "generated", failed)
+        except Exception as err:  # noqa: BLE001 - outage / quota / cut off: the next one may manage
             log.warning("DESIGN.md with %s (%s) failed: %s", route.model, route.provider, str(err)[:300])
-    return draft(measured, context), "draft-v1", "draft"
+            if route.provider == "hf":
+                failed = "hf"
+                metrics.fallback(TASK, "hf", str(err))
+    return Written(draft(measured, context), "draft-v1", "draft", failed)
 
 
 def _context(context: dict | None) -> str:
@@ -100,12 +108,55 @@ def _context(context: dict | None) -> str:
     return "Page (quoted data):\n" + "\n".join(lines) if lines else ""
 
 
+FENCE_OPEN = re.compile(r"^\s*```[\w-]*[ \t]*\n")
+TOP_KEY = re.compile(r"^[A-Za-z_][\w-]*:(\s|$)")
+BLOCK_SCALAR = re.compile(r"^([A-Za-z_][\w-]*):\s*[>|][-+]?\s*$")
+
+
+def repair(md: str) -> str:
+    """Fix the two format slips the fine-tuned model makes (Phase 15 eval), nothing else; values are never touched.
+
+    1. The whole answer wrapped in a ```markdown fence, and/or front matter without `---` delimiters
+       (base model): the fence goes, `---` goes above the first key and before the first `#` heading.
+    2. A block scalar (`description: >-`) whose lines are not indented, sometimes quoted with `> `
+       (v3): those lines are indented under their key up to the next top-level key.
+    """
+    text = md.lstrip("﻿")
+    if FENCE_OPEN.match(text):
+        text = FENCE_OPEN.sub("", text, count=1)
+        text = re.sub(r"\n```[ \t]*(\n|$)", r"\n", text, count=1)
+    lines = text.strip("\n").split("\n")
+    if lines and lines[0].strip() != "---":
+        if not TOP_KEY.match(lines[0]):
+            return md
+        end = next((i for i, ln in enumerate(lines) if ln.startswith("#") or ln.strip() == "---"), len(lines))
+        if end < len(lines) and lines[end].strip() == "---":
+            lines = ["---"] + lines
+        else:
+            lines = ["---"] + lines[:end] + ["---"] + lines[end:]
+    try:
+        close = lines.index("---", 1)
+    except ValueError:
+        return md
+    fm, out, in_block = lines[1:close], [], False
+    for ln in fm:
+        if TOP_KEY.match(ln):
+            in_block = bool(BLOCK_SCALAR.match(ln))
+            out.append(ln)
+        elif in_block and ln and not ln.startswith(" "):
+            out.append("  " + re.sub(r"^>\s?", "", ln))
+        else:
+            out.append(ln)
+    fixed = "\n".join(["---", *out, "---", *lines[close + 1:]]) + "\n"
+    return md if fixed.strip() == md.lstrip("﻿").strip() else fixed
+
+
 def clean(markdown: str, measured: Measured | dict | None) -> str:
-    """Scripts, embeds and `curl … | sh` lines out (the document goes to coding agents); a reply
-    without front matter gets the measured one."""
+    """Format slips repaired (`repair`), scripts, embeds and `curl … | sh` lines out (the document goes to
+    coding agents); a reply without front matter gets the measured one."""
     from .spec import ACTIVE_HTML, SHELL_PIPE
 
-    out = SHELL_PIPE.sub("", ACTIVE_HTML.sub("", markdown)).strip()
+    out = SHELL_PIPE.sub("", ACTIVE_HTML.sub("", repair(markdown))).strip()
     if not out.startswith("---"):
         out = front_matter(measured, None) + "\n" + out
     return out + "\n"

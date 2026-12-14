@@ -15,6 +15,15 @@ Tools: {"type": "tool", "id", "tool": "color" | "font", "image": {...}, "region"
 "Colors" / "Find font" menu items) goes to the app's POST /tools/<tool> (worker/tools_api.py) the
 same way, chunks and all; the answer is {"type": "tool_result", "id", "result"} or {..., "error"}.
 
+Start the app: {"type": "start_app", "id"} (the popup's "Start the app" button, and the first run
+after install) launches the installed app in the background when it isn't answering, waits until it
+answers /health (up to START_WAIT seconds) and replies {"type": "start_app_result", "id", "ok",
+"error"?}. `app_running` in the hello reply is that same /health check, not just app.json existing
+(a crashed app leaves its app.json behind).
+
+{"type": "status", "id"} → {"type": "status_result", "id", "app_running"}: the same check on a
+connection that is already open (the popup asks each time it opens).
+
 Only our extension may talk to it: the browser checks the manifest's allowed_origins, and the host
 checks the caller's origin (its first argument) again against the same list.
 """
@@ -52,6 +61,7 @@ LOST_CHUNKS_RETRY = 5  # seconds: the capture arrived without all its chunks (ho
 SYNC_TIMEOUT = httpx.Timeout(60.0, connect=2.0)
 TOOL_TIMEOUT = httpx.Timeout(120.0, connect=2.0)  # OCR of a big screenshot on a slow CPU
 TOOLS = ("color", "font")
+START_WAIT = 45.0  # seconds the host waits for a started app to answer /health
 APP_FILE = "app.json"
 _ID = re.compile(r"^[A-Za-z0-9._:-]{1,200}$")
 _SHA = re.compile(r"^[0-9a-f]{64}$")
@@ -72,6 +82,71 @@ def read_app_info(home: Path | None = None) -> dict | None:
     if not isinstance(info, dict) or not isinstance(info.get("port"), int) or not isinstance(info.get("token"), str):
         return None
     return info
+
+
+def app_answering(home: Path | None = None, timeout: float = 1.0) -> bool:
+    """The app in app.json answers /health (it may have crashed and left app.json behind)."""
+    info = read_app_info(home)
+    if info is None:
+        return False
+    try:
+        response = httpx.get(f"http://127.0.0.1:{info['port']}/health", timeout=timeout, trust_env=False)
+        return response.status_code == 200 and response.json().get("ok") is True
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return False
+
+
+def app_command() -> list[str] | None:
+    """How to start the app in the background: the installed executable beside this host, or this
+    checkout's `python -m worker app` in development. None when neither exists."""
+    from .install import frozen, installed_paths
+
+    if frozen():
+        app = installed_paths()[1]
+        return [str(app), "--background"] if app.exists() else None
+    return [sys.executable, "-m", "worker", "app", "--background"]
+
+
+def launch(command: list[str]) -> None:
+    """Starts the app detached from this host: its own process group, no console, and never our
+    stdin/stdout (they are the browser's message pipe)."""
+    import subprocess
+
+    kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                              "stderr": subprocess.DEVNULL, "close_fds": True}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                                   | subprocess.CREATE_NO_WINDOW)
+    else:
+        kwargs["start_new_session"] = True
+    if not getattr(sys, "frozen", False):
+        kwargs["cwd"] = str(Path(__file__).resolve().parent.parent)  # apps/worker: `-m worker` resolves
+    subprocess.Popen(command, **kwargs)  # noqa: S603 - our own executable, fixed arguments
+
+
+def start_app(*, answering: Callable[[], bool] = app_answering, command: Callable[[], list[str] | None] = app_command,
+              run: Callable[[list[str]], None] = launch, wait: float = START_WAIT,
+              sleep: Callable[[float], None] | None = None) -> tuple[bool, str | None]:
+    """(ok, error): the app answers afterwards. Does nothing when it already does."""
+    import time
+
+    if answering():
+        return True, None
+    cmd = command()
+    if cmd is None:
+        return False, "The JustCreate app isn't installed here."
+    try:
+        run(cmd)
+    except OSError as err:
+        log.warning("couldn't start the app: %s", err)
+        return False, "The JustCreate app couldn't be started."
+    pause = sleep or time.sleep
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        pause(0.5)
+        if answering():
+            return True, None
+    return False, "The JustCreate app was started but isn't answering yet."
 
 
 # ---------- framing ----------
@@ -205,9 +280,11 @@ class Host:
     already joined) and returns its ack."""
 
     def __init__(self, forward: Callable[[dict], dict] = forward_to_app, *,
-                 app_running: Callable[[], bool] = lambda: read_app_info() is not None,
-                 max_image: int = DEFAULT_MAX_IMAGE, tool: Callable[[dict], dict] = forward_tool):
+                 app_running: Callable[[], bool] = app_answering,
+                 max_image: int = DEFAULT_MAX_IMAGE, tool: Callable[[dict], dict] = forward_tool,
+                 starter: Callable[[], tuple[bool, str | None]] = start_app):
         self.forward = forward
+        self.starter = starter
         self.forward_tool = tool
         self.app_running = app_running
         self.max_chunks = math.ceil(max_image / CHUNK_BYTES)
@@ -229,6 +306,14 @@ class Host:
             return self.capture(message, capture_id)
         if kind == "tool":
             return self.tool(message, capture_id)
+        if kind == "status":  # the popup asks again on an open connection: is the app up now?
+            return {"type": "status_result", "id": capture_id, "app_running": bool(self.app_running())}
+        if kind == "start_app":
+            ok, error = self.starter()
+            reply: dict[str, Any] = {"type": "start_app_result", "id": capture_id, "ok": ok}
+            if error:
+                reply["error"] = error
+            return reply
         return rejected(capture_id, f"unknown message type {str(kind)[:40]!r}")
 
     def hello(self, message: dict) -> dict:

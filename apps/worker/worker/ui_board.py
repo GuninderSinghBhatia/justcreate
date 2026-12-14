@@ -14,31 +14,40 @@ loopback Host and X-JustCreate-UI checks on every call).
     POST /ui/api/clusters/{id}                  {status: accepted|rejected|suggested, name?}
     GET  /ui/api/jobs                           the job panel; POST /ui/api/jobs/{id}/retry
     GET  /ui/img/{id}[?full=1]                  the card image (session cookie only: <img> can't send headers)
+    GET  /ui/api/events                         server-sent: image.saved, job.finished (session cookie only:
+                                                EventSource can't send headers either)
 
 Everything goes through the same tables the job handlers use (worker/localdb.py).
 """
 
 from __future__ import annotations
 
+import json
+import queue as queue_mod
 import shutil
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
+from . import llm
 from .localdb import LOCAL_USER, LocalDB
 from .queue import PRIORITY_USER, QueueFull
 from .store import NotFound
 
 NAME_MAX = 120
+EVENTS_KEEPALIVE = 15.0
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}  # as worker/ui.py
 
 
 def mount(app: Any, *, store, queue, signed_in: Callable[[Request], None], cookie_ok: Callable[[Request], bool],
-          headers: dict, wake: Callable[[], None] | None = None) -> None:
+          headers: dict, wake: Callable[[], None] | None = None, events=None,
+          keepalive: float = EVENTS_KEEPALIVE) -> None:
     db = LocalDB(store)
 
     def nudge() -> None:
@@ -178,7 +187,7 @@ def mount(app: Any, *, store, queue, signed_in: Callable[[Request], None], cooki
         analysis = db.select("analyses", {"reference_id": f"eq.{image_id}", "limit": "1",
                                           "select": "caption,summary,tags,mood,palette,fonts,model_version,observed,inferred"})
         a = analysis[0] if analysis else None
-        design = db.select("image_designs", {"reference_id": f"eq.{image_id}", "select": "markdown,model,kind,updated_at", "limit": "1"})
+        design = db.select("image_designs", {"reference_id": f"eq.{image_id}", "select": "markdown,model,kind,fallback_from,updated_at", "limit": "1"})
         return {
             "image": {k: i.get(k) for k in ("id", "board_id", "page_title", "page_url", "source_url", "alt_text", "width",
                                              "height", "created_at")},
@@ -257,7 +266,36 @@ def mount(app: Any, *, store, queue, signed_in: Callable[[Request], None], cooki
                                                "created_at", "updated_at")}
                        | {"params": {k: v for k, v in (j.get("params") or {}).items() if k in ("cluster_id", "fresh")},
                           "partial": j.get("partial") if j["status"] == "running" else None})
-        return {"jobs": out, "counts": queue.counts()}
+        # The fine-tuned model's endpoint: "warming" while a scaled-to-zero endpoint starts (minutes).
+        return {"jobs": out, "counts": queue.counts(), "model": llm.endpoint_status()}
+
+    @app.get("/ui/api/events")
+    def board_events(request: Request) -> StreamingResponse:
+        """The board's live view: a new capture shows within a second instead of at the next poll."""
+        if not cookie_ok(request):
+            raise HTTPException(401)
+        origin = request.headers.get("origin")
+        if origin and urlsplit(origin).hostname not in LOOPBACK_HOSTS:
+            raise HTTPException(403, "cross-site request")
+        if events is None:
+            raise HTTPException(404, "no live events here")
+        listener = events.subscribe()
+
+        def stream():
+            try:
+                yield "retry: 3000\n\n"
+                while True:
+                    try:
+                        event = listener.get(timeout=keepalive)
+                    except queue_mod.Empty:
+                        yield ": keep-alive\n\n"
+                        continue
+                    yield f"event: {event['type']}\ndata: {json.dumps(_public(event))}\n\n"
+            finally:
+                events.unsubscribe(listener)
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={**headers, "Cache-Control": "no-store"})
 
     @app.post("/ui/api/jobs/{job_id}/retry")
     def retry(job_id: str, request: Request) -> dict:
@@ -267,6 +305,15 @@ def mount(app: Any, *, store, queue, signed_in: Callable[[Request], None], cooki
             raise HTTPException(404, "no such job")
         nudge()
         return {"ok": status == "queued", "status": status}
+
+
+def _public(event: dict) -> dict:
+    """What the page needs from an event: ids and states, never file paths or page text."""
+    image = event.get("image") or {}
+    out = {k: event.get(k) for k in ("type", "board_id", "reference_id", "kind", "status") if event.get(k) is not None}
+    if image.get("id"):
+        out["image_id"] = image["id"]
+    return out
 
 
 def _open_job(queue, kind: str, reference_id: str) -> dict | None:

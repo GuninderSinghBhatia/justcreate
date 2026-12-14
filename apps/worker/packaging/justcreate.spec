@@ -38,14 +38,22 @@ HOST_EXCLUDES = EXCLUDES + ["numpy", "sklearn", "scipy", "anthropic", "groq", "g
 # keyring finds its OS backends through entry points, which PyInstaller doesn't follow.
 HIDDEN = collect_submodules("uvicorn") + collect_submodules("keyring.backends") + (
     collect_submodules("win32ctypes") if sys.platform == "win32" else [])
+# The app window (worker/ui.py open_window): pywebview picks its backend at run time.
+HIDDEN += {"win32": ["webview.platforms.edgechromium", "webview.platforms.winforms", "clr"],
+           "darwin": ["webview.platforms.cocoa"]}.get(sys.platform, [])
 MAC = sys.platform == "darwin"
 sign = os.environ.get("MACOS_APP_IDENTITY") if MAC else None
 entitlements = str(ROOT / "packaging" / "macos" / "entitlements.plist") if MAC else None
 icon_win = ROOT / "packaging" / "windows" / "justcreate.ico"
+BOARD_APP = ROOT / "worker" / "ui_board_app"
+if not (BOARD_APP / "index.html").exists():
+    raise SystemExit("the board page isn't built: npm run build -w desktop-board (from the repo root)")
 
 app_a = Analysis([str(ROOT / "packaging" / "app_main.py")], pathex=[str(ROOT)], hiddenimports=HIDDEN,
                  excludes=EXCLUDES, datas=[(str(WORK / "extension.json"), "."),
-                                           (str(ROOT / "worker" / "ui_static"), "worker/ui_static")])
+                                           (str(ROOT / "worker" / "ui_static"), "worker/ui_static"),
+                                           # The canvas board (apps/desktop-board, built by build.ps1 / build.sh first).
+                                           (str(BOARD_APP), "worker/ui_board_app")])
 host_a = Analysis([str(ROOT / "packaging" / "host_main.py")], pathex=[str(ROOT)], excludes=HOST_EXCLUDES + ["fastapi", "uvicorn"])
 
 app_exe = EXE(PYZ(app_a.pure), app_a.scripts, [], exclude_binaries=True, name=APP_NAME, console=False,

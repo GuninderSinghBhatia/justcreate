@@ -27,7 +27,9 @@ from statistics import mean, median
 from typing import Any
 
 import align
+from worker import design
 from worker.measure import parse
+from worker.model_prompt import from_v3
 
 SECTIONS = ("Overview", "Colors", "Typography", "Layout", "Shapes & Depth", "Components", "Do's and Don'ts")
 HEADING = re.compile(r"^##\s+(.+?)\s*$", re.M)
@@ -89,11 +91,19 @@ def invented_fonts(fm: dict, m) -> int:
     return len(out)
 
 
+repair = design.repair  # the worker applies the same fix to HF replies (design.clean)
+
+
 def score(output: str, row: dict[str, Any], *, cut_off: bool = False, latency_s: float | None = None,
-          output_tokens: int | None = None) -> dict[str, Any]:
-    """Every metric for one generated DESIGN.md. `row` is a dataset metadata row (measured, design_language)."""
-    m = parse(row["measured"])
-    vf = align.value_fidelity(output, row["measured"])
+          output_tokens: int | None = None, repaired: bool = False) -> dict[str, Any]:
+    """Every metric for one generated DESIGN.md. `row` is a dataset metadata row (measured, design_language).
+    `repaired=True` scores `repair(output)` (format slips fixed) and records whether it changed anything."""
+    fixed = repair(output) if repaired else output
+    changed = fixed != output
+    output = fixed
+    # Phase 14 rows store our Measured; v3 rows (screenshot-to-design-md-v3) the dataset's own shape.
+    m = parse(row["measured"]) or from_v3(row["measured"])
+    vf = align.value_fidelity(output, m if m is not None else row["measured"])
     parts = align.split(output)
     fm = parts[0] if parts else {}
     allowed = set(align.measured_colors(m)) if m else set()
@@ -117,6 +127,8 @@ def score(output: str, row: dict[str, Any], *, cut_off: bool = False, latency_s:
         "repeat_lines": repeat_lines(output),
         "repeat_8grams": repeat_ngrams(output),
     }
+    if repaired:
+        s["repaired"] = changed
     if latency_s is not None:
         s["latency_s"] = latency_s
     if output_tokens is not None:
@@ -127,7 +139,7 @@ def score(output: str, row: dict[str, Any], *, cut_off: bool = False, latency_s:
 
 
 PERCENT = ("front_matter_valid", "value_fidelity", "colors_fidelity", "fonts_fidelity", "shape_fidelity",
-           "role_sensibility", "sections_complete", "cut_off", "repeat_lines", "repeat_8grams")
+           "role_sensibility", "sections_complete", "cut_off", "repeat_lines", "repeat_8grams", "repaired")
 AVERAGE = ("extra_colors", "invented_hex", "invented_font", "output_tokens", "latency_s", "tokens_per_s")
 
 

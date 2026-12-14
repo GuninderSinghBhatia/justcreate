@@ -91,8 +91,11 @@ class LocalDB:
         if table in ("references", "board_items"):
             images = self.store.query("select * from images" + _sql_ids("id", params.get("id")),
                                       tuple(_ids(params.get("id")) or ()))
-            return [self._reference(i) if table == "references" else
-                    {"board_id": i["board_id"], "reference_id": i["id"], "user_id": LOCAL_USER} for i in images]
+            if table == "references":
+                return [self._reference(i) for i in images]
+            # Taken off its board's canvas (on_board = 0): still in the library, no longer on the board.
+            return [{"board_id": i["board_id"], "reference_id": i["id"], "user_id": LOCAL_USER}
+                    for i in images if i.get("on_board", 1)]
         if table == "clusters":
             return [{**c, "user_id": LOCAL_USER} for c in self.store.query("select * from clusters order by created_at")]
         if table == "cluster_members":
@@ -116,10 +119,11 @@ class LocalDB:
         original = storage_path(image["path"])
         return {
             "id": image["id"], "user_id": LOCAL_USER, "type": "image",
-            "title": image.get("page_title") or image.get("alt_text"),
+            "title": image.get("user_title") or image.get("page_title") or image.get("alt_text"),
             "source_url": image.get("source_url"), "page_url": image.get("page_url"),
             "file_path": original, "thumbnail_path": storage_path(image.get("thumbnail")) or original,
-            "note": None, "labels": [], "metadata": meta, "created_at": image["created_at"],
+            "note": image.get("note"), "labels": json.loads(image["labels"]) if image.get("labels") else [],
+            "description": image.get("description"), "metadata": meta, "created_at": image["created_at"],
         }
 
     def _project(self, table: str, row: dict, columns: str) -> dict:
@@ -129,7 +133,8 @@ class LocalDB:
                 out.update(row)
             elif "(" in token:
                 name, inner = token[:-1].split("(", 1)
-                out[name] = self._embedded(table, row, name, inner)
+                alias, _, relation = name.rpartition(":")  # `members:cluster_members(…)`
+                out[alias or relation] = self._embedded(table, row, relation, inner)
             else:
                 alias, _, expr = token.rpartition(":") if ":" in token else ("", "", token)
                 out[alias or _leaf(expr)] = _get(row, expr)

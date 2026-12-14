@@ -1,0 +1,31 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["dom", "dom.iterable", "esnext"],
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "react-jsx",
+    "types": ["vite/client"],
+    "paths": {
+      "@/lib/actions": ["./src/shims/actions.ts"],
+      "@/lib/cluster-actions": ["./src/shims/cluster-actions.ts"],
+      "@/lib/spec-actions": ["./src/shims/spec-actions.ts"],
+      "@/lib/upload": ["./src/shims/upload.ts"],
+      "@/lib/references": ["./src/shims/references.ts"],
+      "@/components/site-header": ["./src/shims/site-header.tsx"],
+      "@/components/auto-refresh": ["./src/shims/auto-refresh.tsx"],
+      "next/navigation": ["./src/shims/navigation.ts"],
+      "next/link": ["./src/shims/link.tsx"],
+      "next/dynamic": ["./src/shims/dynamic.tsx"],
+      "next/cache": ["./src/shims/cache.ts"],
+      "@/*": ["../web/src/*"]
+    }
+  },
+  "include": ["src"]
+}

@@ -15,7 +15,7 @@ import httpx
 import pytest
 from PIL import Image, ImageDraw
 
-from worker import config, design, embed, jobs, llm, measure, spec, vision
+from worker import config, design, embed, jobs, llm, measure, metrics, model_prompt, spec, vision
 from worker.localdb import LOCAL_USER, LocalDB, LocalDBError
 from worker.queue import SqliteQueue
 from worker.store import LocalStore
@@ -137,7 +137,7 @@ def test_store_migration_3_keeps_clusters_from_a_v2_file(tmp_path):
     db.close()
     s = LocalStore(tmp_path)
     try:
-        assert s.version == store_mod.SCHEMA_VERSION == 3
+        assert s.version == store_mod.SCHEMA_VERSION == 4
         assert s.clusters("b1") == [{"id": "c1", "board_id": "b1", "name": "Kept", "ai_name": "Kept", "summary": None,
                                      "source": "ai", "status": "accepted", "created_at": now, "image_ids": ["i1"]}]
         assert s.query("pragma foreign_key_check") == []
@@ -198,7 +198,7 @@ def test_capture_to_analysis_clusters_and_design_md_on_the_local_store(local, mo
     monkeypatch.setattr(vision, "analyze_with_llm", lambda s, image, ctx: fake_analysis(next(calls)))
     monkeypatch.setattr(jobs, "name_clusters", lambda s, groups, taken: [("Group", "A group.") for _ in groups])
     monkeypatch.setattr(jobs.refine, "refine", lambda s, clusters: None)  # no model review in this test
-    monkeypatch.setattr(spec, "_with_fallback", lambda s, call: (None, None, "no model in tests"))
+    monkeypatch.setattr(spec, "_with_fallback", lambda s, call: (None, None, "no model in tests", None))
     woken = []
     sync = SyncService(store, settings, queue=queue, analyze=True, on_queued=lambda: woken.append(1))
     ids = [sync.handle(capture(page(seed=i * 20), id=f"c{i}", title=f"Page {i}"))["image_id"] for i in range(6)]
@@ -235,9 +235,9 @@ def endpoint(monkeypatch):
         if body.get("stream"):  # the design job streams (its text shows on the board page as it grows)
             chunks = [payload[i:i + 40] for i in range(0, len(payload), 40)]
             lines = [f"data: {json.dumps({'choices': [{'delta': {'content': c}}]})}\n\n" for c in chunks]
-            lines.append(f"data: {json.dumps({'choices': [{'delta': {}, 'finish_reason': 'stop'}]})}\n\ndata: [DONE]\n\n")
+            lines.append(f"data: {json.dumps({'choices': [{'delta': {}, 'finish_reason': state.get('finish_reason', 'stop')}]})}\n\ndata: [DONE]\n\n")
             return httpx.Response(200, text="".join(lines), headers={"content-type": "text/event-stream"})
-        return httpx.Response(200, json={"choices": [{"message": {"content": payload}, "finish_reason": "stop"}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": payload}, "finish_reason": state.get("finish_reason", "stop")}]})
 
     monkeypatch.setattr(llm, "_hf_client", httpx.Client(transport=httpx.MockTransport(handle)))
     return state
@@ -261,13 +261,18 @@ def test_design_job_sends_screenshot_and_measured_json_like_training(local, endp
     sent = endpoint["requests"][0]
     assert sent["stream"] is True
     assert sent["model"] == "justcreate" and [m["role"] for m in sent["messages"]] == ["user"]  # no system prompt
+    assert sent["chat_template_kwargs"] == {"enable_thinking": False}  # as in training and its eval
+    assert sent["repetition_penalty"] == settings.hf_repetition_penalty == 1.05  # no greedy repetition loops
+    assert sent["max_tokens"] == settings.hf_max_tokens
     image_part, text_part = sent["messages"][0]["content"]
-    assert image_part["type"] == "image_url" and text_part["text"].startswith(design.INSTRUCTION)
-    assert text_part["text"] == design.prompt(measure.from_dom(dom))  # the training input, exactly
+    assert image_part["type"] == "image_url" and text_part["text"].startswith(model_prompt.HEAD)
+    # The v3 training input, exactly: site name from the title, the page's origin, measured values.
+    assert text_part["text"] == design.prompt(measure.from_dom(dom), {"title": "Example page", "url": "https://example.com/", "dom": dom})
+    assert "Write the DESIGN.md for Example page (https://example.com):" in text_part["text"]
     jpeg = Image.open(io.BytesIO(base64.b64decode(image_part["image_url"]["url"].split(",", 1)[1])))
-    assert jpeg.width == design.WIDTH  # 1600 px wide → 768, as the training screenshots
+    assert max(jpeg.size) == design.MAX_SIDE  # 1600 × 900 → 768 on the longest side, as in training
     saved = db.select("image_designs", {"reference_id": f"eq.{image_id}", "select": "*"})[0]
-    assert saved["kind"] == "generated" and saved["model"] == "justcreate"
+    assert saved["kind"] == "generated" and saved["model"] == "justcreate" and saved["fallback_from"] is None
     assert saved["markdown"].startswith("---\nname: Example") and "<script" not in saved["markdown"]
 
 
@@ -278,21 +283,29 @@ def test_design_falls_back_then_drafts_from_measured_values(local, endpoint):
                           "fonts": {"heading": {"family": "Segoe UI", "size": 32, "weight": 600}},
                           "rounded": {"sm": 4}, "spacing": {"md": 16}})
     endpoint["replies"] = [(400, "bad request")]  # not retried; no online provider set → draft
-    md, model, kind = design.write(settings, Image.new("RGB", (100, 80), "white"), m, context={"title": 'A "quoted" title', "host": "x.com"})
-    assert (model, kind) == ("draft-v1", "draft")
+    metrics.reset()
+    md, model, kind, fallback_from = design.write(settings, Image.new("RGB", (100, 80), "white"), m, context={"title": 'A "quoted" title', "host": "x.com"})
+    assert (model, kind, fallback_from) == ("draft-v1", "draft", "hf")
+    assert metrics.snapshot()["fallbacks"] == {"design": 1}
     assert 'name: "A \\"quoted\\" title"' in md and 'cta: "#0067b8"' in md and "fontFamily: \"Segoe UI\"" in md
     assert "sm: 4px" in md and "md: 16px" in md and "## Colors" in md
 
 
-def test_design_instruction_matches_training():
-    align = Path(__file__).resolve().parents[3] / "training" / "align.py"
-    if not align.exists():
-        pytest.skip("training/ not in this checkout")
-    text = align.read_text(encoding="utf-8")
-    start = text.index("INSTRUCTION = (")
-    namespace: dict = {}
-    exec(text[start:text.index("\n)\n", start) + 3], namespace)  # noqa: S102 - our own constant
-    assert namespace["INSTRUCTION"] == design.INSTRUCTION
+def test_design_cut_off_reply_falls_back(local, endpoint):
+    """A reply stopped at max_tokens is no complete DESIGN.md: the next model writes it instead."""
+    settings, store, queue, db = local
+    settings = dataclasses.replace(settings, **HF)
+    endpoint["replies"] = [(200, DOC)]
+    endpoint["finish_reason"] = "length"
+    metrics.reset()
+    written = design.write(settings, Image.new("RGB", (100, 80), "white"), None)
+    assert written.kind == "draft" and written.fallback_from == "hf"
+    assert metrics.snapshot()["llm"]["hf"]["truncated"] == 1
+
+
+def test_tall_page_is_cropped_like_training():
+    img = design.model_image(Image.new("RGB", (1280, 6000), "white"))
+    assert img.size == (393, 768)  # top 1280 × 2500 (1024:2000), longest side 768
 
 
 # ---------- the desktop app: pipeline thread + board page ----------
@@ -384,3 +397,16 @@ def test_board_api_needs_the_session_and_validates(desktop_app):
     assert client.post("/ui/api/jobs/nope/retry", headers=UI).status_code == 404
     assert client.get("/ui/board.js").status_code == 200
     assert client.get("/ui/api/boards", headers={**UI, "host": "evil.test"}).status_code == 403
+
+
+def test_design_job_drops_repetition_penalty_an_endpoint_refuses(local, endpoint):
+    settings, store, queue, db = local
+    settings = dataclasses.replace(settings, **HF)
+    image_id = SyncService(store, settings).handle(capture(page()))["image_id"]
+    queue.enqueue(LOCAL_USER, "design", reference_id=image_id)
+    endpoint["replies"] = [(400, '{"error": "unknown field: repetition_penalty"}'), (200, DOC), (200, DOC)]
+    jobs.Worker(settings, db, queue).run_due()
+
+    first, second = endpoint["requests"][:2]
+    assert first["repetition_penalty"] == 1.05 and "repetition_penalty" not in second
+    assert db.select("image_designs", {"reference_id": f"eq.{image_id}", "select": "*"})[0]["kind"] == "generated"

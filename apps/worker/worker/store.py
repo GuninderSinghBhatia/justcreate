@@ -139,6 +139,26 @@ MIGRATIONS: list[str] = [
     create index records_board_idx on records (tbl, board_id);
     create index records_ref_idx on records (tbl, ref_id)
     """,
+    # 4: the canvas board (worker/ui_canvas.py, the web app's board): what the user writes on a
+    #    reference (title, note, labels as a JSON list, description), on_board = 0 for an image taken
+    #    off its board's canvas (kept in the library, as the web app's board_items), each image's place
+    #    on the canvas, and each board's Excalidraw scene.
+    """
+    alter table images add column user_title text;
+    alter table images add column note text;
+    alter table images add column labels text;
+    alter table images add column description text;
+    alter table images add column on_board integer not null default 1;
+    create table canvas_items (
+      image_id text primary key references images (id) on delete cascade,
+      x real not null, y real not null, w real not null, h real not null, z real not null default 0
+    );
+    create table board_canvas (
+      board_id   text primary key references boards (id) on delete cascade,
+      document   text not null,
+      updated_at text not null
+    );
+    """,
 ]
 SCHEMA_VERSION = len(MIGRATIONS)
 

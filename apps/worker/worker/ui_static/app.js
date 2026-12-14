@@ -251,4 +251,6 @@ function show(tab) {
 }
 
 document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => show(b.dataset.tab)));
-show("boards");
+// /ui/#settings etc. (the board page's menu links here); the boards list otherwise.
+const asked = location.hash.slice(1);
+show(document.querySelector(`.tab[data-tab="${CSS.escape(asked)}"]`) ? asked : "boards");

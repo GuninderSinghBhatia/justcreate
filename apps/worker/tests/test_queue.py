@@ -235,8 +235,8 @@ def test_deferred_job_keeps_its_attempts(q, clock):
 def test_pool_runs_jobs_in_parallel_and_by_priority(tmp_path):
     settings = replace(S, worker_concurrency=3, queue_max_pending=0)
     q = SqliteQueue(tmp_path / "jobs.db", settings)
-    for i in range(6):
-        q.enqueue("u", "analyze", reference_id=f"bg{i}", priority=PRIORITY_BACKGROUND)
+    for i in range(6):  # captures: they run beside a clicked job (background work would wait for it)
+        q.enqueue("u", "analyze", reference_id=f"bg{i}", priority=PRIORITY_NORMAL)
     q.enqueue("u", "analyze", reference_id="clicked", priority=PRIORITY_USER)
     started: list[str] = []
     in_flight, peak = [0], [0]

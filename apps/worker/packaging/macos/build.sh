@@ -19,6 +19,8 @@ echo "JustCreate $VERSION"
 [ -n "$STORE_ID" ] || echo "warning: CHROME_EXTENSION_ID is not set: the installed host will refuse every extension"
 
 rm -rf build/dist build/macos-scripts build/macos-resources
+# The canvas board page (apps/desktop-board → worker/ui_board_app), bundled by the spec.
+(cd ../.. && npm run build -w desktop-board)
 uv run --with 'pyinstaller>=6.10,<7' pyinstaller packaging/justcreate.spec --noconfirm --distpath build/dist --workpath build/work
 APP=build/dist/JustCreate.app
 cp packaging/macos/uninstall.sh "$APP/Contents/Resources/uninstall.sh"

@@ -11,7 +11,7 @@
 </head>
 <body>
   <header>
-    <h1>JustCreate</h1>
+    <h1><a href="/ui/board" title="Back to the board">JustCreate</a></h1>
     <span id="version" class="muted"></span>
     <nav>
       <button data-tab="boards" class="tab active">Boards</button>
@@ -34,6 +34,7 @@
         </form>
         <p class="muted small">Drag an image onto a board to move it.</p>
         <h2 class="jobs-title">Jobs</h2>
+        <p id="model-status" class="small model-status" role="status" hidden></p>
         <p id="job-counts" class="muted small"></p>
         <ol id="job-list" class="job-list"></ol>
       </aside>

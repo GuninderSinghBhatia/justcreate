@@ -21,6 +21,7 @@ dependencies = [
   "rapidocr>=3.4",
   "onnxruntime>=1.20",
   "umap-learn>=0.5.7",
+  "pywebview>=5.3 ; sys_platform == 'darwin' or sys_platform == 'win32'",
 ]
 
 [dependency-groups]

@@ -177,7 +177,7 @@ def test_spec_fallback_chain_tries_hf_first_then_current_provider():
             raise llm.HFError(503, "loading")
         return "doc"
 
-    result, model, reason = spec._with_fallback(HF, call)
-    assert (result, model, reason) == ("doc", "openai/gpt-oss", None)
+    result, model, reason, fallback_from = spec._with_fallback(HF, call)
+    assert (result, model, reason, fallback_from) == ("doc", "openai/gpt-oss", None, "hf")
     assert [r.provider for r in tried] == ["hf", "groq"]
-    assert spec._with_fallback(replace(HF, groq_api_key=None, hf_model=None), call) == (None, None, "no AI model is configured")
+    assert spec._with_fallback(replace(HF, groq_api_key=None, hf_model=None), call) == (None, None, "no AI model is configured", None)

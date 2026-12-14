@@ -118,8 +118,10 @@ def repair(md: str) -> str:
 
     1. The whole answer wrapped in a ```markdown fence, and/or front matter without `---` delimiters
        (base model): the fence goes, `---` goes above the first key and before the first `#` heading.
-    2. A block scalar (`description: >-`) whose lines are not indented, sometimes quoted with `> `
-       (v3): those lines are indented under their key up to the next top-level key.
+    2. A block scalar (`description: >-`) whose lines are not indented, sometimes quoted with `> `, or
+       indented less than its first line (v3, more often with repetition_penalty 1.10): every line is
+       set to 2 spaces under its key up to the next lowercase top-level key.
+    3. Front matter opened with `---` but never closed (v3 at 1.10): `---` goes before the first `#` heading.
     """
     text = md.lstrip("﻿")
     if FENCE_OPEN.match(text):
@@ -134,17 +136,23 @@ def repair(md: str) -> str:
             lines = ["---"] + lines
         else:
             lines = ["---"] + lines[:end] + ["---"] + lines[end:]
-    try:
-        close = lines.index("---", 1)
-    except ValueError:
-        return md
+    # A section heading (`## Overview`); `# …` alone could be a YAML comment inside the front matter.
+    heading = next((i for i, ln in enumerate(lines) if ln.startswith("##")), len(lines))
+    close = next((i for i, ln in enumerate(lines[1:heading], 1) if ln.strip() == "---"), None)
+    if close is None:
+        if heading == len(lines):
+            return md
+        lines = lines[:heading] + ["---"] + lines[heading:]  # never closed: close it before the first heading
+        close = heading
     fm, out, in_block = lines[1:close], [], False
     for ln in fm:
-        if TOP_KEY.match(ln):
+        # Front-matter keys are lowercase; inside a block scalar, prose such as "Colors: `#030014` …" stays prose.
+        if TOP_KEY.match(ln) and not (in_block and not ln[0].islower()):
             in_block = bool(BLOCK_SCALAR.match(ln))
             out.append(ln)
-        elif in_block and ln and not ln.startswith(" "):
-            out.append("  " + re.sub(r"^>\s?", "", ln))
+        elif in_block and ln.strip():
+            # Each line at 2 spaces: unindented, `> `-quoted or less indented than the first all end the scalar.
+            out.append("  " + re.sub(r"^>\s?", "", ln.lstrip()))
         else:
             out.append(ln)
     fixed = "\n".join(["---", *out, "---", *lines[close + 1:]]) + "\n"

@@ -146,8 +146,9 @@ class Settings:
     # request asks for chat_template_kwargs {"enable_thinking": false}.
     hf_thinking: bool = False
     # HF_REPETITION_PENALTY: sent with DESIGN.md requests (vLLM's `repetition_penalty`; 1 = off). Greedy
-    # decoding of the v3 model looped on a third of the test rows until the token cap (training/out/eval).
-    hf_repetition_penalty: float = 1.05
+    # decoding of the v3 model looped on a third of the test rows until the token cap; 1.05 left 13.5% cut
+    # off, 1.10 2.7% (its indentation slips are fixed by design.repair). training/out/eval, PROGRESS Phase 15.
+    hf_repetition_penalty: float = 1.10
     # HF_TASKS: which tasks go to the HF model when LLM_PROVIDER=hf. The fine-tuned model was trained
     # on "design" only (screenshot → DESIGN.md); "naming" and "spec" reach it zero-shot.
     hf_tasks: tuple[str, ...] = ("naming", "spec", "design")
@@ -263,7 +264,7 @@ def load_settings(require_supabase: bool = True, desktop: bool = False) -> Setti
         hf_warmup_seconds=float(env.get("HF_WARMUP_SECONDS", "300")),
         hf_max_tokens=max(256, int(env.get("HF_MAX_TOKENS", "8192"))),
         hf_thinking=env.get("HF_THINKING", "").strip().lower() in ("1", "true", "yes"),
-        hf_repetition_penalty=max(1.0, float(env.get("HF_REPETITION_PENALTY") or "1.05")),
+        hf_repetition_penalty=max(1.0, float(env.get("HF_REPETITION_PENALTY") or "1.10")),
         hf_tasks=tuple(t for t in (x.strip().lower() for x in env.get("HF_TASKS", "naming,spec,design").split(","))
                        if t in ("naming", "spec", "design")),
         job_store=(env.get("JOB_STORE") or "supabase").strip().lower(),

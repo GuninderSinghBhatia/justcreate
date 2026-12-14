@@ -262,7 +262,7 @@ def test_design_job_sends_screenshot_and_measured_json_like_training(local, endp
     assert sent["stream"] is True
     assert sent["model"] == "justcreate" and [m["role"] for m in sent["messages"]] == ["user"]  # no system prompt
     assert sent["chat_template_kwargs"] == {"enable_thinking": False}  # as in training and its eval
-    assert sent["repetition_penalty"] == settings.hf_repetition_penalty == 1.05  # no greedy repetition loops
+    assert sent["repetition_penalty"] == settings.hf_repetition_penalty == 1.10  # no greedy repetition loops
     assert sent["max_tokens"] == settings.hf_max_tokens
     image_part, text_part = sent["messages"][0]["content"]
     assert image_part["type"] == "image_url" and text_part["text"].startswith(model_prompt.HEAD)
@@ -408,5 +408,5 @@ def test_design_job_drops_repetition_penalty_an_endpoint_refuses(local, endpoint
     jobs.Worker(settings, db, queue).run_due()
 
     first, second = endpoint["requests"][:2]
-    assert first["repetition_penalty"] == 1.05 and "repetition_penalty" not in second
+    assert first["repetition_penalty"] == 1.10 and "repetition_penalty" not in second
     assert db.select("image_designs", {"reference_id": f"eq.{image_id}", "select": "*"})[0]["kind"] == "generated"

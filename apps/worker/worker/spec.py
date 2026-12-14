@@ -232,18 +232,24 @@ def representative(board: Board) -> str | None:
 
 
 def cluster_measured(board: Board, rep: measure.Measured | None) -> measure.Measured | None:
-    """The representative's measurements, with each colour role and radius the cluster agrees on
-    (2+ members) taking the cluster's value. Contrast is recomputed from the colours downstream."""
+    """The representative's measurements (colour and font tools' values, stored by the analysis),
+    pooled over the cluster: each colour role, font role and radius the cluster agrees on (2+
+    members) takes the cluster's value, and a role the representative lacks is filled from the
+    members that have it. Contrast is recomputed from the colours downstream."""
     if rep is None:
         return None
     agg = measured_aggregate(board)
     m = rep.model_copy(deep=True)
-    for role, entries in (agg.get("colors") or {}).items():
-        if entries and entries[0]["count"] >= 2:
-            m.colors[role] = entries[0]["hex"]
-    for kind, entries in (agg.get("radii") or {}).items():
-        if entries and entries[0]["count"] >= 2:
-            m.radii[kind] = entries[0]["px"]
+
+    def pooled(group: str, current: dict, value) -> None:
+        for role, entries in (agg.get(group) or {}).items():
+            if entries and (entries[0]["count"] >= 2 or role not in current):
+                current[role] = value(entries[0])
+
+    pooled("colors", m.colors, lambda e: e["hex"])
+    pooled("radii", m.radii, lambda e: e["px"])
+    pooled("fonts", m.fonts, lambda e: measure.MeasuredFont(**{k: v for k, v in e.items()
+                                                               if k in measure.MeasuredFont.model_fields}))
     return m
 
 

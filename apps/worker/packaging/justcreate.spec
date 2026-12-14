@@ -13,7 +13,7 @@ import os
 import sys
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).parent  # apps/worker
 sys.path.insert(0, str(ROOT))
@@ -25,18 +25,19 @@ ids = {"chrome": [i for i in os.environ.get("CHROME_EXTENSION_ID", "").replace("
        "edge": os.environ.get("EDGE_EXTENSION_ID") or None}
 (WORK / "extension.json").write_text(json.dumps(ids), "utf-8")
 
-# The desktop app runs the AI pipeline (numpy, scikit-learn, the provider SDKs), but not the heavy
-# local models: CLIP (torch, ~1 GB; clustering falls back to tags and captions, worker/embed.py NoClip)
-# and OCR (fonts from pixels; colours are still measured, and DOM captures carry exact fonts).
+# The desktop app runs the AI pipeline (numpy, scikit-learn, the provider SDKs) and OCR (rapidocr +
+# onnxruntime + OpenCV, ~200 MB: fonts from pixels for the Font Tool and for every DESIGN.md, which
+# otherwise only DOM captures would have). Not the heaviest local model: CLIP (torch, ~1 GB;
+# clustering falls back to tags and captions, worker/embed.py NoClip).
 # UMAP (numba + llvmlite, ~60 MB) is left out too: clustering then groups on the distance itself
 # (cluster._stable_groups' fallback). timm comes with open_clip and is only for STRUCTURE_MODEL.
-EXCLUDES = ["torch", "torchvision", "open_clip", "timm", "rapidocr", "onnxruntime", "cv2",
+EXCLUDES = ["torch", "torchvision", "open_clip", "timm",
             "umap", "numba", "llvmlite", "pynndescent",
             "tkinter", "matplotlib", "pytest", "IPython"]
 # The host needs none of it.
-HOST_EXCLUDES = EXCLUDES + ["numpy", "sklearn", "scipy", "anthropic", "groq", "google"]
+HOST_EXCLUDES = EXCLUDES + ["numpy", "sklearn", "scipy", "anthropic", "groq", "google", "rapidocr", "onnxruntime", "cv2"]
 # keyring finds its OS backends through entry points, which PyInstaller doesn't follow.
-HIDDEN = collect_submodules("uvicorn") + collect_submodules("keyring.backends") + (
+HIDDEN = collect_submodules("rapidocr") + collect_submodules("uvicorn") + collect_submodules("keyring.backends") + (
     collect_submodules("win32ctypes") if sys.platform == "win32" else [])
 # The app window (worker/ui.py open_window): pywebview picks its backend at run time.
 HIDDEN += {"win32": ["webview.platforms.edgechromium", "webview.platforms.winforms", "clr"],
@@ -53,7 +54,9 @@ app_a = Analysis([str(ROOT / "packaging" / "app_main.py")], pathex=[str(ROOT)], 
                  excludes=EXCLUDES, datas=[(str(WORK / "extension.json"), "."),
                                            (str(ROOT / "worker" / "ui_static"), "worker/ui_static"),
                                            # The canvas board (apps/desktop-board, built by build.ps1 / build.sh first).
-                                           (str(BOARD_APP), "worker/ui_board_app")])
+                                           (str(BOARD_APP), "worker/ui_board_app")]
+                       # rapidocr's config.yaml, default_models.yaml and its .onnx models (inside the package).
+                       + collect_data_files("rapidocr"))
 host_a = Analysis([str(ROOT / "packaging" / "host_main.py")], pathex=[str(ROOT)], excludes=HOST_EXCLUDES + ["fastapi", "uvicorn"])
 
 app_exe = EXE(PYZ(app_a.pure), app_a.scripts, [], exclude_binaries=True, name=APP_NAME, console=False,

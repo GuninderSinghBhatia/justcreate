@@ -236,3 +236,24 @@ def test_only_a_single_clusters_document_goes_to_the_fine_tuned_model():
     assert not model_writes_cluster(hf, {"cluster_id": "c1", "section": "colors"})  # section rewrites: the cited path
     assert not model_writes_cluster(hf, {"cluster_ids": ["c1"]})  # a board document focused on clusters
     assert not model_writes_cluster(groq, {"cluster_id": "c1"})
+
+
+def test_cluster_measured_pools_fonts_and_fills_roles_the_representative_lacks():
+    from worker.measure import Measured, MeasuredFont
+    from worker.spec import cluster_measured
+
+    def m(colors, fonts):
+        return Measured(source="pixels", scope="image", units="image px", colors=colors,
+                        fonts={r: MeasuredFont(**f) for r, f in fonts.items()})
+
+    inter = {"similar_to": ["Inter"], "category": "grotesk", "size": 16, "weight": 400}
+    serif = {"similar_to": ["Lora"], "category": "serif", "size": 48, "weight": 700}
+    b = board()
+    b.analyses[A]["observed"] = {"measured": m({"canvas": "#ffffff"}, {"body": inter}).model_dump()}
+    b.analyses[B]["observed"] = {"measured": m({"canvas": "#ffffff", "cta": "#0055ff"}, {"body": inter, "display": serif}).model_dump()}
+    b.analyses[C]["observed"] = {"measured": m({"canvas": "#ffffff"}, {"body": inter}).model_dump()}
+    rep = m({"canvas": "#ffffff"}, {"body": {"similar_to": ["Roboto"], "category": "grotesk", "size": 15, "weight": 400}})
+    out = cluster_measured(b, rep)
+    assert out.fonts["body"].similar_to == ["Inter"] and out.fonts["body"].size == 16  # 3 members agree
+    assert out.fonts["display"].similar_to == ["Lora"]  # only B has a display face: filled in
+    assert out.colors["cta"] == "#0055ff"  # only B has a CTA colour: filled in

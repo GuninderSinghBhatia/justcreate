@@ -10,6 +10,7 @@ import {
   updateReference,
 } from "@/lib/actions";
 import type { ReferenceView } from "@/lib/references";
+import { ImageDesignPanel } from "@/components/image-design-panel";
 import { safeHost } from "./reference-card";
 
 /**
@@ -174,6 +175,8 @@ export function ReferenceDrawer({
             <TagRow label="Fonts" values={r.analysis.fonts} />
           </section>
         )}
+
+        <ImageDesignPanel referenceId={r.id} />
 
         <section className="flex flex-col gap-2 border-t border-foreground/20 pt-4">
           {onBoard ? (

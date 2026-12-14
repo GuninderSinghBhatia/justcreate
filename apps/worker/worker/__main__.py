@@ -45,6 +45,7 @@ from . import cache, logs, metrics
 from .config import load_settings
 from .db import Supabase
 from .jobs import Worker
+from .jobs import remeasure_fonts as remeasure
 from .llm import warm_up
 from .queue import JobQueue, open_queue
 
@@ -456,11 +457,25 @@ def compare_models() -> None:
     print(f"side by side: {Path(args.out).resolve() / 'compare.html'}")
 
 
+def remeasure_fonts() -> None:
+    """Fonts for the desktop library's images that were analysed without OCR (see jobs.remeasure_fonts)."""
+    from .localdb import LOCAL_USER, LocalDB
+    from .store import LocalStore
+
+    settings = load_settings(require_supabase=False, desktop=True)
+    store = LocalStore(settings.local_home)
+    try:
+        print(json.dumps(remeasure(LocalDB(store), LOCAL_USER, log=log.info)))
+    finally:
+        store.close()
+
+
 if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else "serve"
     local = {"app": desktop_app, "native-host": native_host, "register": register, "unregister": register,
              "settings": open_settings, "keys": keys, "logs": show_logs, "measure-image": measure_image,
-             "measure": measure_reference, "hf-check": hf_check, "compare-models": compare_models}
+             "measure": measure_reference, "hf-check": hf_check, "compare-models": compare_models,
+             "remeasure-fonts": remeasure_fonts}
     if command == "cluster-eval":  # Supabase, or the local store with --local
         cluster_eval()
         raise SystemExit(0)

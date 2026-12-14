@@ -410,3 +410,38 @@ def test_design_job_drops_repetition_penalty_an_endpoint_refuses(local, endpoint
     first, second = endpoint["requests"][:2]
     assert first["repetition_penalty"] == 1.10 and "repetition_penalty" not in second
     assert db.select("image_designs", {"reference_id": f"eq.{image_id}", "select": "*"})[0]["kind"] == "generated"
+
+
+def test_remeasure_fonts_fills_analyses_measured_without_fonts(local, monkeypatch):
+    """Images analysed by a build without OCR get their fonts measured afterwards; the rest is kept."""
+    settings, store, queue, db = local
+    sync = SyncService(store, settings)
+    a = sync.handle(capture(page(), id="a"))["image_id"]
+    b = sync.handle(capture(page(seed=40), id="b", title="Second"))["image_id"]
+    no_fonts = measure.Measured(source="pixels", scope="image", units="image px", colors={"canvas": "#fafaf8"})
+    with_fonts = no_fonts.model_copy(update={"fonts": {"body": measure.MeasuredFont(similar_to=["Inter"], size=16)}})
+    db.insert("analyses", {"reference_id": a, "user_id": LOCAL_USER, "caption": "one",
+                           "observed": {"measured": no_fonts.model_dump(), "note": "kept"}}, upsert_on="reference_id")
+    db.insert("analyses", {"reference_id": b, "user_id": LOCAL_USER, "observed": {"measured": with_fonts.model_dump()}},
+              upsert_on="reference_id")
+    calls = []
+
+    def fake_measure(image, dom=None, *, fonts=True):
+        calls.append(fonts)
+        return no_fonts.model_copy(update={"fonts": {"heading": measure.MeasuredFont(similar_to=["Lora"], size=40)}})
+
+    monkeypatch.setattr(measure, "ocr_available", lambda: True)
+    monkeypatch.setattr(measure, "measure", fake_measure)
+    assert jobs.remeasure_fonts(db, LOCAL_USER) == {"checked": 2, "updated": 1, "skipped": 1}
+    assert calls == [True]  # only the analysis without fonts, with OCR on
+    row = db.select("analyses", {"reference_id": f"eq.{a}", "select": "caption,observed"})[0]
+    assert row["caption"] == "one" and row["observed"]["note"] == "kept"
+    assert row["observed"]["measured"]["fonts"]["heading"]["similar_to"] == ["Lora"]
+    assert row["observed"]["measured"]["colors"] == {"canvas": "#fafaf8"}  # colours as they were
+
+
+def test_remeasure_fonts_needs_ocr(local, monkeypatch):
+    settings, store, queue, db = local
+    monkeypatch.setattr(measure, "ocr_available", lambda: False)
+    with pytest.raises(RuntimeError, match="OCR"):
+        jobs.remeasure_fonts(db, LOCAL_USER)

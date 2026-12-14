@@ -182,7 +182,7 @@ _ocr_available: bool | None = None
 
 
 def ocr_available() -> bool:
-    """rapidocr is left out of the desktop bundle: there, fonts aren't read from pixels."""
+    """True when rapidocr loads (bundled in the desktop app; a dev install may lack its native parts)."""
     global _ocr_available
     if _ocr_available is None:
         try:

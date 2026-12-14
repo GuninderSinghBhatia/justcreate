@@ -24,6 +24,7 @@ export default defineConfig({
       exact("@/lib/upload", "upload.ts"),
       exact("@/lib/references", "references.ts"),
       exact("@/components/site-header", "site-header.tsx"),
+      exact("@/components/image-design-panel", "image-design-panel.tsx"),
       exact("@/components/auto-refresh", "auto-refresh.tsx"),
       exact("next/navigation", "navigation.ts"),
       exact("next/link", "link.tsx"),

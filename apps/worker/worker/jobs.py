@@ -738,6 +738,39 @@ def design_input(settings: Settings, db, user_id: str, reference_id: str):
     context = {"title": ref.get("title"), "host": urlparse(page).hostname, "url": page, "dom": meta.get("measured")}
     return image, measured, context
 
+def remeasure_fonts(db, user_id: str, log=log.info) -> dict:
+    """Fonts for analyses stored without any (made by a build without OCR): reads them from each
+    image (and its page's DOM values) and adds them to observed.measured. Colours and everything
+    else in the analysis are kept. `python -m worker remeasure-fonts`."""
+    if not measure.ocr_available():
+        raise RuntimeError("OCR (rapidocr) isn't installed here, so fonts can't be read from pixels")
+    counts = {"checked": 0, "updated": 0, "skipped": 0}
+    for row in db.select("analyses", {"user_id": f"eq.{user_id}", "select": "reference_id,observed"}):
+        counts["checked"] += 1
+        observed = row.get("observed") or {}
+        old = measure.parse(observed.get("measured"))
+        if old is not None and old.fonts:
+            counts["skipped"] += 1
+            continue
+        refs = db.select("references", {"id": f"eq.{row['reference_id']}", "user_id": f"eq.{user_id}", "select": "*"})
+        if not refs:
+            counts["skipped"] += 1
+            continue
+        ref = refs[0]
+        path = owned_path(ref.get("file_path"), user_id) or owned_path(ref.get("thumbnail_path"), user_id)
+        image = _open(db.download(path)) if path else None
+        new = measure.measure(image, (ref.get("metadata") or {}).get("measured"), fonts=True)
+        if new is None or not new.fonts:
+            counts["skipped"] += 1
+            continue
+        merged = old.model_copy(update={"fonts": new.fonts, "type_scale": old.type_scale or new.type_scale}) if old else new
+        db.update("analyses", {"reference_id": f"eq.{row['reference_id']}"},
+                  {"observed": {**observed, "measured": merged.model_dump()}})
+        counts["updated"] += 1
+        log("fonts for %s: %s", row["reference_id"], ", ".join(sorted(new.fonts)))
+    return counts
+
+
 def _open(raw: bytes) -> Image.Image | None:
     try:
         img = Image.open(io.BytesIO(raw))

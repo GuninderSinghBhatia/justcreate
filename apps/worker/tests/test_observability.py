@@ -554,3 +554,25 @@ def test_open_window_without_a_toolkit_says_so(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "webview", None)  # import fails
     assert ui.open_window("http://127.0.0.1:1/ui/") is False
+
+
+def test_open_window_allows_downloads(monkeypatch):
+    """pywebview blocks downloads by default: every Download button would do nothing."""
+    import sys
+    from types import SimpleNamespace
+
+    from worker import ui
+
+    class Events:
+        def __init__(self):
+            self.restored = self
+
+        def __iadd__(self, _):
+            return self
+
+    fake = SimpleNamespace(settings={"ALLOW_DOWNLOADS": False},
+                           create_window=lambda *a, **k: SimpleNamespace(events=Events()),
+                           start=lambda **k: None)
+    monkeypatch.setitem(sys.modules, "webview", fake)
+    assert ui.open_window("http://127.0.0.1:1/ui/") is True
+    assert fake.settings["ALLOW_DOWNLOADS"] is True

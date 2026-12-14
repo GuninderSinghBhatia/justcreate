@@ -384,6 +384,9 @@ def open_window(url: str) -> bool:
         return False
     try:
         webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True  # store links etc. go to the browser
+        # Off by default in pywebview: without it every Download button (design.md, board .zip,
+        # colour tokens) does nothing. Files go to the Downloads folder.
+        webview.settings["ALLOW_DOWNLOADS"] = True
         window = webview.create_window(APP_NAME, url, width=1360, height=880, min_size=(900, 600))
         if sys.platform == "win32":
             window.events.restored += lambda: _repaint(window)

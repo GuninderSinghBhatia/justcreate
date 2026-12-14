@@ -18,13 +18,14 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
+from urllib.parse import urlparse
 
 import numpy as np
 from PIL import Image
 from pydantic import BaseModel, Field, create_model
 from sklearn.cluster import KMeans
 
-from . import cache, measure, metrics
+from . import cache, design, measure, metrics
 from .config import Settings
 from .db import Supabase, in_list, owned_path
 from .llm import THINK, UNTRUSTED_RULE, Route, prompt_budget, routes, structured, untrusted
@@ -181,6 +182,9 @@ def _run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str,
     board = load_board(db, user_id, board_id, params.get("cluster_ids") or [], scope)
     if not board.refs:
         raise RuntimeError("this cluster has no references" if scope else "board has no references")
+    if model_writes_cluster(settings, params):
+        _write_cluster_with_model(settings, db, user_id, board, job_id, progress)
+        return
     section = params.get("section")
     if section:
         current = latest_spec(db, board_id, scope)
@@ -205,6 +209,72 @@ def _run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str,
         **extra, **({"job_id": job_id} if job_id else {}), **({"cluster_id": scope} if scope else {}), "model": model, "cluster_ids": params.get("cluster_ids") or [],
         "cited": sorted({board.long[s] for s in CITE.findall(markdown) if s in board.long}),
     })
+
+
+# ---------- a cluster's design.md from the fine-tuned model ----------
+# The fine-tuned model was trained on one screenshot + its measured values → one DESIGN.md. A
+# cluster is one style, so its document is written the same way: from the cluster's best-scoring
+# screenshot, with each measured colour / radius replaced by the value most of the cluster shares.
+
+def model_writes_cluster(settings: Settings, params: dict) -> bool:
+    """A single cluster's whole document, with the DESIGN.md task routed to the fine-tuned model."""
+    return bool(params.get("cluster_id")) and not params.get("section") and settings.provider_for(design.TASK) == "hf"
+
+
+def representative(board: Board) -> str | None:
+    """The best-scoring member that has a stored image."""
+    for _, members in board.groups:
+        for ref_id in members:
+            ref = board.refs.get(ref_id) or {}
+            if ref.get("file_path") or ref.get("thumbnail_path"):
+                return ref_id
+    return None
+
+
+def cluster_measured(board: Board, rep: measure.Measured | None) -> measure.Measured | None:
+    """The representative's measurements, with each colour role and radius the cluster agrees on
+    (2+ members) taking the cluster's value. Contrast is recomputed from the colours downstream."""
+    if rep is None:
+        return None
+    agg = measured_aggregate(board)
+    m = rep.model_copy(deep=True)
+    for role, entries in (agg.get("colors") or {}).items():
+        if entries and entries[0]["count"] >= 2:
+            m.colors[role] = entries[0]["hex"]
+    for kind, entries in (agg.get("radii") or {}).items():
+        if entries and entries[0]["count"] >= 2:
+            m.radii[kind] = entries[0]["px"]
+    return m
+
+
+def _write_cluster_with_model(settings: Settings, db: Supabase, user_id: str, board: Board,
+                              job_id: str | None, progress: Progress | None) -> None:
+    rep_id = representative(board)
+    image, rep_measured, context = None, None, {"title": board.title}
+    if rep_id:
+        ref = board.refs[rep_id]
+        rows = db.select("references", {"id": f"eq.{rep_id}", "user_id": f"eq.{user_id}", "select": "metadata"})
+        meta = (rows[0].get("metadata") if rows else None) or {}
+        path = owned_path(ref.get("file_path"), user_id) or owned_path(ref.get("thumbnail_path"), user_id)
+        if path:
+            try:
+                image = Image.open(io.BytesIO(db.download(path)))
+                image.load()
+            except Exception:  # noqa: BLE001 - SVG or a missing file: the model writes from the values alone
+                image = None
+        rep_measured = measured_of(board.analyses.get(rep_id))
+        page = ref.get("page_url") or ref.get("source_url") or ""
+        context = {"title": board.title, "host": urlparse(page).hostname, "url": page, "dom": meta.get("measured")}
+    measured = cluster_measured(board, rep_measured)
+    written = design.write(settings, image, measured, context=context, progress=progress)
+    sources = {"cluster_id": board.focus.cluster_id if board.focus else None, "model": written.model,
+               "representative": rep_id, "members": sum(len(m) for _, m in board.groups), "cluster_ids": [],
+               "cited": [rep_id] if rep_id else []}
+    if written.fallback_from:
+        sources["fallback_from"] = written.fallback_from
+    if job_id:
+        sources["job_id"] = job_id
+    save_version(db, user_id, board.id, written.markdown, written.kind, sources)
 
 
 def _with_fallback(settings: Settings, call):

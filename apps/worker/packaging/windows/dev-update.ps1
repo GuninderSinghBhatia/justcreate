@@ -103,8 +103,10 @@ try {
     } finally { Pop-Location }
 
     Write-Log "installing $($installer.Name)"
-    $p = Start-Process -FilePath $installer.FullName -Wait -PassThru `
+    # Not -Wait: in PowerShell 5.1 it waits for the whole process tree, and the installer starts the app.
+    $p = Start-Process -FilePath $installer.FullName -PassThru `
       -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS'
+    $p.WaitForExit()
     if ($p.ExitCode) { throw "installer failed (exit $($p.ExitCode))" }
     Set-Content -Path $State -Value $head -Encoding ascii -NoNewline
     Remove-Item $Failed -ErrorAction SilentlyContinue

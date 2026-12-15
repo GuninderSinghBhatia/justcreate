@@ -4,6 +4,7 @@ export const SPEC_SECTIONS = [
   ["palette", "Color palette"],
   ["typography", "Typography"],
   ["layout", "Layout and composition"],
+  ["imagery", "Imagery and graphics"],
   ["components", "UI components"],
   ["effects", "Visual effects"],
   ["motion", "Animations and interactions"],

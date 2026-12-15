@@ -101,7 +101,7 @@ server.registerTool(
   {
     title: "Get a board's design.md",
     description:
-      "Returns the design.md for a JustCreate board: visual direction, palette (hex), typography, layout, components, effects, motion, " +
+      "Returns the design.md for a JustCreate board: visual direction, palette (hex), typography, layout, imagery and graphics, components, effects, motion, " +
       "responsive rules, implementation tokens (CSS variables / Tailwind), key reference images and a reference map. Claims cite " +
       "[ref:xxxxxx] ids; images written as ref:xxxxxx are stored in JustCreate (use get_references to see them). Pass `cluster` " +
       "for that cluster's own design.md: one style family only, the right brief when the user wants a specific look. " +

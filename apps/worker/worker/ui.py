@@ -200,7 +200,8 @@ def mount(app: Any, *, home: Path, token: str, store=None, reload: Callable[[], 
     def state(request: Request) -> dict:
         signed_in(request)
         saved = config.read_saved(home)
-        settings = config.load_settings(require_supabase=False, desktop=True)
+        settings = config.load_settings(require_supabase=False, desktop=True, home=home)
+        keys = keychain.secrets()
         available = True
         try:
             keychain._keyring()
@@ -209,10 +210,10 @@ def mount(app: Any, *, home: Path, token: str, store=None, reload: Callable[[], 
         return {
             "app": APP_NAME, "version": APP_VERSION, "home": str(home),
             "saved": saved,
-            "keys": {name: keychain.hint(keychain.get_secret(name)) for name in keychain.SECRET_NAMES},
+            "keys": {name: keychain.hint(keys.get(name)) for name in keychain.SECRET_NAMES},
             "keychain": available,
             "gateway": {"url": saved.get("GATEWAY_URL"), "email": saved.get("GATEWAY_EMAIL"),
-                        "signed_in": bool(saved.get("GATEWAY_URL") and keychain.get_secret("HF_API_KEY"))},
+                        "signed_in": bool(saved.get("GATEWAY_URL") and keys.get("HF_API_KEY"))},
             "routing": {"analysis": settings.provider_for("analysis"), "spec": settings.provider_for("spec")},
             "crash": {"enabled": settings.crash_reports, "url_set": bool(settings.crash_report_url),
                       "pending": len(crash.pending(home / "crashes"))},
@@ -222,20 +223,32 @@ def mount(app: Any, *, home: Path, token: str, store=None, reload: Callable[[], 
     async def save_settings(request: Request) -> dict:
         signed_in(request)
         body = await _json(request)
+        if set(body) - {"LLM_PROVIDER", "HF_BASE_URL", "HF_MODEL", "CRASH_REPORTS"}:
+            raise HTTPException(400, "Unknown setting.")
         values: dict[str, str | None] = {}
         if "LLM_PROVIDER" in body:
             if body["LLM_PROVIDER"] not in PROVIDERS:
                 raise HTTPException(400, "unknown provider")
             values["LLM_PROVIDER"] = body["LLM_PROVIDER"]
         if "HF_BASE_URL" in body:
-            url = str(body["HF_BASE_URL"] or "").strip().rstrip("/")
+            url = body["HF_BASE_URL"]
+            if url is not None and not isinstance(url, str):
+                raise HTTPException(400, "The model endpoint must be a URL.")
+            url = (url or "").strip().rstrip("/")
             if url and not config.secure_url(url):
                 raise HTTPException(400, "The model endpoint must start with https://")
             values["HF_BASE_URL"] = url
         if "HF_MODEL" in body:
-            values["HF_MODEL"] = str(body["HF_MODEL"] or "")[:200]
+            model = body["HF_MODEL"]
+            if model is not None and (not isinstance(model, str) or len(model.strip()) > 200):
+                raise HTTPException(400, "The model name must be text up to 200 characters.")
+            values["HF_MODEL"] = model
         if "CRASH_REPORTS" in body:
-            values["CRASH_REPORTS"] = "1" if body["CRASH_REPORTS"] else None
+            if not isinstance(body["CRASH_REPORTS"], bool):
+                raise HTTPException(400, "Crash reporting must be true or false.")
+            values["CRASH_REPORTS"] = "1" if body["CRASH_REPORTS"] else "0"
+        if not values:
+            return {"ok": True}
         config.save_settings(home, values)
         changed()
         log.info("settings changed: %s", ", ".join(sorted(values)) or "nothing")
@@ -270,9 +283,10 @@ def mount(app: Any, *, home: Path, token: str, store=None, reload: Callable[[], 
     async def save_key(request: Request):
         signed_in(request)
         body = await _json(request)
-        name, value = body.get("name"), str(body.get("value") or "")
-        if name not in keychain.SECRET_NAMES or len(value) > 500:
-            raise HTTPException(400, "unknown key")
+        name, value = body.get("name"), body.get("value")
+        if name not in keychain.SECRET_NAMES or not isinstance(value, str) or len(value) > 500:
+            raise HTTPException(400, "Provide a supported key name and a text value.")
+        value = value.strip()
         try:
             keychain.set_secret(name, value)
         except keychain.KeychainUnavailable as err:

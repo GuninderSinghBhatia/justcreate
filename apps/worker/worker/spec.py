@@ -18,14 +18,13 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
-from urllib.parse import urlparse
 
 import numpy as np
 from PIL import Image
 from pydantic import BaseModel, Field, create_model
 from sklearn.cluster import KMeans
 
-from . import cache, chatgpt_plan, design, measure, metrics
+from . import cache, chatgpt_plan, measure, metrics
 from .config import Settings
 from .db import Supabase, in_list, owned_path
 from .llm import THINK, UNTRUSTED_RULE, Route, prompt_budget, routes, structured, untrusted
@@ -35,16 +34,34 @@ from .styles import STYLES
 log = logging.getLogger(__name__)
 
 SECTIONS: list[tuple[str, str, str]] = [
-    ("direction", "Overall design direction", "Visual style, mood, atmosphere and creative identity in a few sharp paragraphs."),
+    ("direction", "Overall design direction",
+     "Name the first thing the visitor sees, what makes it distinctive, and which choices carry that character "
+     "through the rest of the interface. Describe the composition in concrete visual terms."),
     ("palette", "Color palette", "Primary, secondary, background, surface, text and accent colours as a table: role, hex, usage, citations. Contrast notes."),
-    ("typography", "Typography", "Type styles and hierarchy (display, heading, body, label, mono) with sizes, weights, tracking, and Google Fonts suggestions with fallbacks."),
-    ("layout", "Layout and composition", "Grid, max widths, spacing scale (px), alignment, density and visual hierarchy."),
-    ("components", "UI components", "Recurring components (nav, cards, buttons, panels…) with concrete styling: radius, borders, padding, states."),
-    ("effects", "Visual effects", "Gradients, shadows, textures, borders, glass, glow — as concrete CSS-level values."),
-    ("motion", "Animations and interactions", "Motion style, durations, easing, hover and transition patterns. Mostly Inferred unless visible."),
+    ("typography", "Typography",
+     "Cite the lettering traits that give the references their voice. Propose one distinctive display treatment "
+     "with an intentional contrast to body and UI roles. Specify the type pairing or single-family rationale, "
+     "fallbacks, fluid scale, weight, leading, tracking, line breaks and narrow-screen behavior where relevant."),
+    ("layout", "Layout and composition",
+     "Specify the focal point, alignment and rhythm, then the grid, widths and spacing needed to reproduce them."),
+    ("imagery", "Imagery and graphics",
+     "Translate relevant artwork, photography, textures or lettering into one signature visual treatment. "
+     "Cite the source traits, then specify what to make, its medium and technique, placement, crop or scale, "
+     "palette treatment and mobile behavior. Say whether to create an original, use an approved asset or "
+     "keep the design image-free. A deliberate image-free direction is valid when supported by the references."),
+    ("components", "UI components",
+     "Specify the components called for by the references or known product needs, with concrete styling and states."),
+    ("effects", "Visual effects",
+     "Specify the effects that contribute to the direction, where they apply, and their CSS values. "
+     "Keep surfaces plain where additional effects serve no purpose."),
+    ("motion", "Animations and interactions",
+     "Describe purposeful transitions or stationary behavior. Give durations and easing for motion you specify. "
+     "Mostly Inferred unless visible."),
     ("responsive", "Responsive design", "How the direction adapts to mobile, tablet and desktop: breakpoints, what stacks, what scales."),
     ("guardrails", "Do and don't", "Two short lists: **Do** (what keeps this direction recognisable) and **Don't** (what would break it — e.g. extra typefaces, drop shadows, off-palette accents). Each item cited or tagged Inferred."),
-    ("implementation", "Implementation guidance", "Practical build steps, then a ```css :root {}``` block of design tokens (colours, fonts, spacing, radius, shadows) and a Tailwind theme.extend snippet."),
+    ("implementation", "Implementation guidance",
+     "Practical build steps covering the signature graphic if used and how to deliver the chosen typography. "
+     "Then CSS :root tokens for colors, fonts, spacing, radius and shadows, and a Tailwind theme.extend snippet."),
 ]
 TITLE = {key: title for key, title, _ in SECTIONS}
 REF_MAP = "Reference map"
@@ -64,15 +81,31 @@ MAX_IMAGES = 6
 
 SYSTEM = (
     "You write design.md files: design specifications a coding agent (Claude Code, Cursor) will build from. "
-    "Be specific and concrete — hex codes, px values, font names, durations — never generic adjectives. "
+    "Commit to a visual point of view. Explain what makes it recognizable in the first viewport and carry "
+    "the same visual idea into the rest of the design. "
+    "Treat posters, photos, illustrations, textures, lettering and other non-UI references as design evidence "
+    "alongside screenshots. Borrow a specific technique or composition and say how it translates to a new interface. "
+    "For example, if supported by the references, turn an ASCII print into an original fixed-width hero illustration "
+    "or adapt a pixel-art crop into a crisp two-tone spot graphic. Choose techniques from this board. "
+    "Give display type an expressive job through width, case, rhythm, line breaks, scale contrast or alignment. "
+    "Keep reading text and controls legible. Choose available faces or describe the traits a substitute needs. "
+    "Edit for specificity before returning the brief. Each paragraph, bullet or table row must add a distinct "
+    "visual observation or a decision the builder can act on. Replace vague praise like 'clean and modern' or "
+    "'premium and immersive' with what produces the effect, such as the alignment, type proportions, or image crop. "
+    "Cut repeated advice, placeholder marketing copy, decorative badges and invented sections that fill a template. "
+    "Use familiar patterns such as centered heroes, equal card grids, default display fonts, gradients, glow and "
+    "glass only where a specific cited reference or a known task supports them. Make one coherent recommendation "
+    "for each role. A citation must support the stated trait or explain its connection to the proposed choice. "
     "Rules: (1) Every claim cites one or more references inline as [ref:xxxxxx] using only the ids you are given, "
     "one id per bracket: [ref:a1b2c3] [ref:d4e5f6]. "
     "(2) Tag every claim **Observed** only when the value is stated in the measured aggregates or a reference's analysis (its palette, caption, fonts, components); anything you derive or design yourself (px sizes, spacing, durations, z-index, CSS values) is **Inferred**. "
-    "(3) Describe the style so it can be rebuilt; never copy logos, text or assets. "
+    "(3) Describe the style so it can be rebuilt. Create original assets by default. Recommend a saved asset itself "
+    "only when the user's intent to reuse it and permission are established; identify it by its reference id. "
+    "Treat user notes about look, type, and desired assets as design preferences. A preference alone does not verify reuse rights. "
     "(4) Write GitHub-flavoured markdown without top-level headings; tables and bullet lists are welcome; no HTML. "
     "(5) Values under `measured` (in the aggregates and a reference's 'measured (exact)') were read by code: "
-    "use them for the palette roles (canvas, surface, ink, cta…), fonts, sizes, weights, radii and spacing, "
-    "copied character for character and tagged **Observed**; prefer `from: dom` values. A font given as "
+    "relevant values must be copied character for character and tagged **Observed**; prefer `from: dom` values. Measurements from "
+    "artwork describe the artifact; adapting them to a page role is **Inferred**. A font given as "
     "`similar_to` is a look-alike: write \"similar to …\", never name it as the font. "
     "(6) " + UNTRUSTED_RULE
 )
@@ -91,19 +124,20 @@ SpecSections = _section_model()
 # type decisions already made, so tokens and components agree with them.
 SECTION_BATCHES: list[tuple[tuple[str, ...], int]] = [  # (sections, output tokens)
     (("direction", "palette", "typography"), 3000),
-    (("layout", "components", "effects"), 3000),
+    (("layout", "imagery", "components", "effects"), 3000),
     (("motion", "responsive", "guardrails"), 2200),
     (("implementation",), 3000),
 ]
 GROQ_REQUEST_TOKENS = 7600  # under the 8k per-minute cap, with room for the schema
 CHARS_PER_TOKEN = 3.4  # rough, for sizing prompts (markdown, hex codes and JSON tokenise densely)
-CARRY = ("palette", "typography", "components")  # earlier sections later batches must agree with
+CARRY = ("direction", "palette", "typography", "imagery", "components")  # later batches must agree with these
 
 
 class ClusterBrief(BaseModel):
     essence: str = Field(description="2-3 sentences: what defines this group visually, with citations")
     palette: str = Field(description="Colours with hex and role, cited, Observed/Inferred")
-    typography: str = Field(description="Type treatments, cited, Observed/Inferred")
+    typography: str = Field(description="Distinctive lettering and type hierarchy, cited, Observed/Inferred")
+    imagery: str = Field(description="Artwork and graphic techniques that set the mood, cited, and how to adapt them")
     layout: str = Field(description="Layout and spacing traits, cited")
     components_and_effects: str = Field(description="Recurring components and effects, cited")
     motion: str = Field(description="Likely motion/interaction, mostly Inferred, cited")
@@ -188,10 +222,6 @@ def _run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str,
         route = Route("chatgpt", params["spec_model"], params["spec_account"])
     elif selected:
         raise chatgpt_plan.PlanError("Choose an available model and queue generation again.")
-    if route is None and model_writes_cluster(settings, params):
-        _write_cluster_with_model(settings, db, user_id, board, job_id, progress)
-        return
-
     def write(call):
         if route:
             return call(route), route.model, None, None
@@ -222,78 +252,6 @@ def _run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str,
         "cited": sorted({board.long[s] for s in CITE.findall(markdown) if s in board.long}),
         **({"provider": route.provider} if route else {}),
     })
-
-
-# ---------- a cluster's design.md from the fine-tuned model ----------
-# The fine-tuned model was trained on one screenshot + its measured values → one DESIGN.md. A
-# cluster is one style, so its document is written the same way: from the cluster's best-scoring
-# screenshot, with each measured colour / radius replaced by the value most of the cluster shares.
-
-def model_writes_cluster(settings: Settings, params: dict) -> bool:
-    """A single cluster's whole document, with the DESIGN.md task routed to the fine-tuned model."""
-    return bool(params.get("cluster_id")) and not params.get("section") and settings.provider_for(design.TASK) == "hf"
-
-
-def representative(board: Board) -> str | None:
-    """The best-scoring member that has a stored image."""
-    for _, members in board.groups:
-        for ref_id in members:
-            ref = board.refs.get(ref_id) or {}
-            if ref.get("file_path") or ref.get("thumbnail_path"):
-                return ref_id
-    return None
-
-
-def cluster_measured(board: Board, rep: measure.Measured | None) -> measure.Measured | None:
-    """The representative's measurements (colour and font tools' values, stored by the analysis),
-    pooled over the cluster: each colour role, font role and radius the cluster agrees on (2+
-    members) takes the cluster's value, and a role the representative lacks is filled from the
-    members that have it. Contrast is recomputed from the colours downstream."""
-    if rep is None:
-        return None
-    agg = measured_aggregate(board)
-    m = rep.model_copy(deep=True)
-
-    def pooled(group: str, current: dict, value) -> None:
-        for role, entries in (agg.get(group) or {}).items():
-            if entries and (entries[0]["count"] >= 2 or role not in current):
-                current[role] = value(entries[0])
-
-    pooled("colors", m.colors, lambda e: e["hex"])
-    pooled("radii", m.radii, lambda e: e["px"])
-    pooled("fonts", m.fonts, lambda e: measure.MeasuredFont(**{k: v for k, v in e.items()
-                                                               if k in measure.MeasuredFont.model_fields}))
-    return m
-
-
-def _write_cluster_with_model(settings: Settings, db: Supabase, user_id: str, board: Board,
-                              job_id: str | None, progress: Progress | None) -> None:
-    rep_id = representative(board)
-    image, rep_measured, context = None, None, {"title": board.title}
-    if rep_id:
-        ref = board.refs[rep_id]
-        rows = db.select("references", {"id": f"eq.{rep_id}", "user_id": f"eq.{user_id}", "select": "metadata"})
-        meta = (rows[0].get("metadata") if rows else None) or {}
-        path = owned_path(ref.get("file_path"), user_id) or owned_path(ref.get("thumbnail_path"), user_id)
-        if path:
-            try:
-                image = Image.open(io.BytesIO(db.download(path)))
-                image.load()
-            except Exception:  # noqa: BLE001 - SVG or a missing file: the model writes from the values alone
-                image = None
-        rep_measured = measured_of(board.analyses.get(rep_id))
-        page = ref.get("page_url") or ref.get("source_url") or ""
-        context = {"title": board.title, "host": urlparse(page).hostname, "url": page, "dom": meta.get("measured")}
-    measured = cluster_measured(board, rep_measured)
-    written = design.write(settings, image, measured, context=context, progress=progress)
-    sources = {"cluster_id": board.focus.cluster_id if board.focus else None, "model": written.model,
-               "representative": rep_id, "members": sum(len(m) for _, m in board.groups), "cluster_ids": [],
-               "cited": [rep_id] if rep_id else []}
-    if written.fallback_from:
-        sources["fallback_from"] = written.fallback_from
-    if job_id:
-        sources["job_id"] = job_id
-    save_version(db, user_id, board.id, written.markdown, written.kind, sources)
 
 
 def _with_fallback(settings: Settings, call):
@@ -491,10 +449,13 @@ def reference_lines(board: Board, ids: list[str] | None = None, budget: int | No
     """One line per reference, best-scoring cluster members first. With a character budget,
     stops when it's used up; the aggregates still cover every reference."""
     ordered = ids or list(dict.fromkeys([r for _, members in board.groups for r in members] + list(board.refs)))
+    ordered = with_visual_variety(board, ordered)
     lines: list[str] = []
     used = 0
     for n, ref_id in enumerate(ordered):
         line = _reference_line(board, ref_id)
+        if budget is not None and budget >= 800 and len(ordered) > 1 and n < 2:
+            line = line[:budget // 2 - 1]
         if budget is not None and used + len(line) > budget and lines:
             lines.append(f"(+{len(ordered) - n} more references not listed; their colours, fonts and components are in the aggregates)")
             break
@@ -503,21 +464,34 @@ def reference_lines(board: Board, ids: list[str] | None = None, budget: int | No
     return "\n".join(lines)
 
 
+def with_visual_variety(board: Board, ordered: list[str]) -> list[str]:
+    """Give a saved image and a page/screenshot an early slot when both are available."""
+    if not ordered:
+        return ordered
+    first = ordered[0]
+    image_first = board.refs[first]["type"] == "image"
+    other = next((r for r in ordered[1:] if (board.refs[r]["type"] == "image") != image_first), None)
+    return [first, other, *(r for r in ordered[1:] if r != other)] if other else ordered
+
+
 def _reference_line(board: Board, ref_id: str) -> str:
     r, a = board.refs[ref_id], board.analyses.get(ref_id) or {}
     obs, inf = a.get("observed") or {}, a.get("inferred") or {}
     # Titles, notes and labels come from web pages and the user: quoted on one line (see `untrusted`).
     parts = [f"[ref:{board.short[ref_id]}] {r['type']}: \"{untrusted(r.get('title') or 'untitled', 160)}\""]
     styles = [s.get("name") for s in inf.get("styles") or [] if isinstance(s, dict)]
-    for label, value in [("design style", styles), ("caption", a.get("caption")), ("tags", a.get("tags")),
+    for label, value in [("user note", r.get("note")), ("caption", a.get("caption")),
+                         ("imagery (observed)", obs.get("imagery")), ("typography (observed)", obs.get("typography")),
+                         ("design style", styles), ("summary", a.get("summary")), ("tags", a.get("tags")),
                          ("measured (exact)", measure.summary(measured_of(a))), ("palette", a.get("palette")),
-                         ("typography (observed)", obs.get("typography")), ("layout (observed)", obs.get("layout")),
+                         ("layout (observed)", obs.get("layout")),
                          ("components", a.get("components")), ("effects", a.get("effects")),
                          ("fonts (inferred)", inf.get("font_guesses")), ("motion (inferred)", inf.get("motion_hints")),
-                         ("user note", r.get("note")), ("labels", r.get("labels"))]:
+                         ("labels", r.get("labels"))]:
         if value:
-            parts.append(f"{label}: {untrusted(', '.join(map(str, value)) if isinstance(value, list) else value, 400)}")
-    return " · ".join(parts)[:900]
+            limit = 350 if label == "measured (exact)" else 180
+            parts.append(f"{label}: {untrusted(', '.join(map(str, value)) if isinstance(value, list) else value, limit)}")
+    return " · ".join(parts)[:1300]
 
 
 # ---------- LLM steps ----------
@@ -536,16 +510,21 @@ def generate_sections(settings: Settings, db: Supabase, board: Board, route: Rou
                                f"{reference_lines(board, members, budget)}\n\nWrite the brief.", ClusterBrief, route=route)
             out.append(f"### {name}\n" + "\n".join(f"- {k}: {v}" for k, v in brief.model_dump().items()))
         briefs = "Cluster briefs:\n" + "\n\n".join(out) + "\n\n"
+    pictures = load_images(db, board) if route.provider != "hf" or settings.hf_images else []
+    image_context = ""
+    if pictures:
+        image_refs = ", ".join(f"[ref:{board.short[r]}]" for r, _ in pictures)
+        image_context = f"Attached images in order: {image_refs}.\n"
     prompt = (
         f"{board.focus_line()}Board: “{board.name}” — {len(board.refs)} references in {len(board.groups)} group(s): "
         f"{', '.join(n for n, _ in board.groups)}.\n\n"
         f"Measured aggregates (exact, from pixels and analyses):\n{json.dumps(agg, separators=(',', ':'))}\n\n{briefs}"
         f"References:\n{reference_lines(board, budget=budget)}\n\n"
-        f"The attached images are key references: {', '.join(f'[ref:{board.short[r]}]' for r in key_images(board))}.\n"
-        "Write every section of design.md."
+        f"{image_context}Write every section of design.md."
     )
     on_text = (lambda raw: progress(partial_document(board, partial_fields(raw, list(TITLE))))) if progress else None
-    result = structured(settings, "spec", SYSTEM, prompt, SpecSections, images=load_images(db, board), route=route, on_text=on_text)
+    result = structured(settings, "spec", SYSTEM, prompt, SpecSections,
+                        images=[image for _, image in pictures], route=route, on_text=on_text)
     return result.model_dump()
 
 
@@ -589,10 +568,10 @@ def generate_in_batches(settings: Settings, board: Board, agg: dict, route: Rout
     head = board_header(board, agg)
     out: dict[str, str] = {}
     for n, (keys, out_tokens) in enumerate(SECTION_BATCHES, 1):
-        earlier = "".join(f"\n## {TITLE[k]} (already written: stay consistent)\n{out[k][:1200]}\n" for k in CARRY if k in out)
+        earlier = "".join(f"\n## {TITLE[k]} (already written: stay consistent)\n{out[k][:700]}\n" for k in CARRY if k in out)
         ask = (f"\nWrite these sections of design.md: {', '.join(TITLE[k] for k in keys)}. "
-               "Keep each one tight (at most ~250 words): concrete values, tables and lists over prose; "
-               "every bullet and table row cites the references it comes from.")
+               "Use only the space needed for the decisions, up to about 250 words per section. "
+               "Use tables when comparing roles and lists when specifying actions. Cite every bullet and table row.")
         room = _room(out_tokens, head, earlier, ask)
         prompt = f"{head}\nReferences:\n{reference_lines(board, budget=room)}\n{earlier}{ask}"
         schema = _section_model(keys, f"DesignSpecPart{n}")
@@ -655,28 +634,26 @@ def regenerate_section(settings: Settings, board: Board, current_markdown: str, 
 
 
 def key_images(board: Board) -> list[str]:
-    """Best-scoring member of each group first, then the next best, up to MAX_IMAGES."""
-    picks: list[str] = []
-    for depth in range(MAX_IMAGES):
-        for _, members in board.groups:
-            if depth < len(members) and members[depth] not in picks and board.refs[members[depth]].get("thumbnail_path"):
-                picks.append(members[depth])
-            if len(picks) == MAX_IMAGES:
-                return picks
-    return picks
+    """Round-robin by group, with space for both artwork and interface references."""
+    groups = [[r for r in members if board.refs[r].get("thumbnail_path") or board.refs[r].get("file_path")]
+              for _, members in board.groups]
+    order = [members[depth] for depth in range(MAX_IMAGES) for members in groups if depth < len(members)]
+    order += [r for r, ref in board.refs.items() if ref.get("thumbnail_path") or ref.get("file_path")]
+    return with_visual_variety(board, list(dict.fromkeys(order)))[:MAX_IMAGES]
 
 
-def load_images(db: Supabase, board: Board) -> list[Image.Image]:
+def load_images(db: Supabase, board: Board) -> list[tuple[str, Image.Image]]:
     images = []
     for ref_id in key_images(board):
         try:
             ref = board.refs[ref_id]
-            path = owned_path(ref.get("thumbnail_path"), ref.get("user_id", ""))  # user-writable column
+            owner = ref.get("user_id", "")
+            path = owned_path(ref.get("thumbnail_path"), owner) or owned_path(ref.get("file_path"), owner)
             if not path:
                 continue
             img = Image.open(io.BytesIO(db.download(path)))
             img.load()
-            images.append(img)
+            images.append((ref_id, img))
         except Exception:  # noqa: BLE001 - a missing image just means one fewer key reference
             continue
     return images
@@ -715,11 +692,17 @@ def draft_sections(board: Board) -> dict[str, str]:
             fonts = [named[0], named[-1]]
     note = "_Draft built from stored analyses without an AI model; regenerate when a model is available._\n\n"
     layout = "\n".join(f"- {a['layout_notes']} [ref:{board.short[r]}]" for r, a in board.analyses.items() if a.get("layout_notes"))
+    imagery = [
+        f"- **Observed** {untrusted(detail, 180)} [ref:{board.short[ref_id]}]"
+        for ref_id, analysis in board.analyses.items()
+        for detail in (analysis.get("observed") or {}).get("imagery") or []
+    ]
     return {
         "direction": note + "**Inferred** from analysis tags and mood:\n" + rows(agg["tags"][:8] + agg["mood"][:4]),
         "palette": "**Observed** — measured from pixels across the references.\n\n" + palette,
         "typography": typography,
         "layout": "**Observed** layout notes:\n" + (layout[:3000] or "- Not enough data yet."),
+        "imagery": "\n".join(imagery[:12]) or "_No imagery details were recorded in the stored analyses._",
         "components": "**Observed** components:\n" + rows(agg["components"]),
         "effects": "**Observed** effects:\n" + rows(agg["effects"]),
         "motion": "**Inferred**: no motion data in a draft; regenerate with a model.",
@@ -773,7 +756,8 @@ def key_references(board: Board) -> str:
     """The references the document is built from, best first, each with its image: the public file
     when it has one (a saved image's own URL), else `ref:<id>`, which the JustCreate preview shows
     and an agent can fetch with the MCP `get_references` tool. Built in code: every value is real."""
-    order = list(dict.fromkeys([r for _, members in board.groups for r in members] + list(board.refs)))[:MAX_KEY_REFS]
+    order = with_visual_variety(board, list(dict.fromkeys(
+        [r for _, members in board.groups for r in members] + list(board.refs))))[:MAX_KEY_REFS]
     blocks, stored = [], False
     for ref_id in order:
         r, a = board.refs[ref_id], board.analyses.get(ref_id) or {}

@@ -13,6 +13,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, TypeVar
 
@@ -26,8 +27,6 @@ from .config import Settings
 log = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 MAX_SIDE = 1024  # resize images before sending: cheaper, and enough detail for style analysis
-_gemini_client = None
-_groq_client = None
 
 
 UNTRUSTED_RULE = (
@@ -485,14 +484,18 @@ def _json_text(out: str) -> str:
     return out[start:end + 1] if start != -1 and end > start else out
 
 
-def _groq(settings: Settings, model: str, task: str, system: str, text: str, schema: type[T], jpegs: list[bytes],
-          max_tokens: int | None = None) -> T:
+@lru_cache(maxsize=1)
+def _groq_client(api_key: str | None, read_timeout: float, connect_timeout: float):
     from groq import Groq
 
-    global _groq_client
     # No SDK retries: reliability.call retries (honouring retry-after, which free-tier per-minute
     # limits need) and its breaker needs to see how each call ended.
-    _groq_client = _groq_client or Groq(api_key=settings.groq_api_key, max_retries=0, timeout=timeout(settings))
+    return Groq(api_key=api_key, max_retries=0, timeout=httpx.Timeout(read_timeout, connect=connect_timeout))
+
+
+def _groq(settings: Settings, model: str, task: str, system: str, text: str, schema: type[T], jpegs: list[bytes],
+          max_tokens: int | None = None) -> T:
+    client = _groq_client(settings.groq_api_key, settings.llm_read_timeout, settings.llm_connect_timeout)
     content: str | list[dict] = text
     if jpegs:
         content = [
@@ -506,7 +509,7 @@ def _groq(settings: Settings, model: str, task: str, system: str, text: str, sch
         # Its reasoning tokens count against max_completion_tokens: keep them few, or the JSON
         # answer runs out of room ("max completion tokens reached before generating a valid document").
         extra["reasoning_effort"] = "low"
-    response = _groq_client.chat.completions.create(
+    response = client.chat.completions.create(
         model=model,
         messages=[{"role": "system", "content": system}, {"role": "user", "content": content}],
         response_format={"type": "json_schema", "json_schema": {"name": schema.__name__, "schema": strict_schema(schema), "strict": True}},
@@ -572,22 +575,27 @@ def _claude(settings: Settings, model: str, task: str, system: str, text: str, s
     return response.parsed_output
 
 
-def _gemini(settings: Settings, model: str, system: str, text: str, schema: type[T], jpegs: list[bytes]) -> T:
+@lru_cache(maxsize=1)
+def _gemini_client(api_key: str | None, read_timeout: float):
     from google import genai
     from google.genai import types
 
-    global _gemini_client
-    # Keep one client: the SDK closes its HTTP client when the Client object is garbage-collected.
-    _gemini_client = _gemini_client or genai.Client(
-        api_key=settings.gemini_api_key,
+    return genai.Client(
+        api_key=api_key,
         # One timeout only (milliseconds); retries are reliability.call's.
-        http_options=types.HttpOptions(timeout=int(settings.llm_read_timeout * 1000)),
+        http_options=types.HttpOptions(timeout=int(read_timeout * 1000)),
     )
+
+
+def _gemini(settings: Settings, model: str, system: str, text: str, schema: type[T], jpegs: list[bytes]) -> T:
+    from google.genai import types
+
+    client = _gemini_client(settings.gemini_api_key, settings.llm_read_timeout)
     parts = [types.Part.from_bytes(data=j, mime_type="image/jpeg") for j in jpegs]
     config = types.GenerateContentConfig(
         system_instruction=system, response_mime_type="application/json", response_schema=schema,
     )
-    response = _gemini_client.models.generate_content(model=model, contents=[*parts, text], config=config)
+    response = client.models.generate_content(model=model, contents=[*parts, text], config=config)
     usage = getattr(response, "usage_metadata", None)
     metrics.usage(getattr(usage, "prompt_token_count", 0), getattr(usage, "candidates_token_count", 0))
     if isinstance(response.parsed, schema):

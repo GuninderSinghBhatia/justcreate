@@ -43,7 +43,7 @@ MAX_SCENE = 5 * 1024 * 1024
 MAX_ELEMENTS = 20_000
 MAX_UPLOAD = 50 * 1024 * 1024
 CARD_WIDTH, GAP, SPREAD, TRIES = 280, 24, 5 * (280 + 24), 120
-SPEC_SECTIONS = ("direction", "palette", "typography", "layout", "components", "effects", "motion", "responsive",
+SPEC_SECTIONS = ("direction", "palette", "typography", "layout", "imagery", "components", "effects", "motion", "responsive",
                  "guardrails", "implementation")
 ANALYSIS = "reference_id,caption,tags,palette,mood,components,effects,fonts,styles:inferred->styles"
 

@@ -172,8 +172,8 @@ def create_app(settings, token: str, home: Path, *, pipeline: bool = True):
 
     def reload() -> None:
         """After the settings page saved something: read settings.json + the keychain again."""
-        fresh = load_settings(require_supabase=False, desktop=True)
-        app.state.settings = dataclasses.replace(fresh, local_home=str(home), local_store=True, job_store="sqlite",
+        fresh = load_settings(require_supabase=False, desktop=True, home=home)
+        app.state.settings = dataclasses.replace(fresh, local_store=True, job_store="sqlite",
                                                  job_db_path=settings.job_db_path)
         crash.configure(fresh.crash_report_url, fresh.crash_reports)
         network.forget()  # another provider may live somewhere else

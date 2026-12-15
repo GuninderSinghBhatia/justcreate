@@ -24,10 +24,13 @@ class Observed(BaseModel):
     """Directly visible in the image."""
 
     colors: list[str] = Field(description="Dominant colours as hex codes, most prominent first")
-    typography: list[str] = Field(description="Visible type treatments, e.g. 'bold condensed sans headline', 'monospace labels'")
+    typography: list[str] = Field(description="Visible lettering: role, proportions, case, weight, spacing, "
+                                             "line breaks, alignment and how it sits with other elements")
     layout: str = Field(description="Composition and grid as seen: columns, alignment, spacing, hierarchy")
     components: list[str] = Field(description="UI components present, e.g. 'navbar', 'card', 'pill button'")
     effects: list[str] = Field(description="Visual effects present, e.g. 'glassmorphism', 'grain', 'glow', 'gradient mesh'")
+    imagery: list[str] = Field(default_factory=list, description="Visible artwork or graphic motifs. For each, record "
+                               "medium, subject or form, rendering technique, texture and position. Empty if absent.")
 
 
 class Inferred(BaseModel):
@@ -53,7 +56,9 @@ class ReferenceAnalysis(BaseModel):
 SYSTEM = (
     "You analyse saved design references (websites, UI screenshots, images, video thumbnails, social posts) "
     "for a designer's moodboard tool. Describe the visual design itself, specifically and concretely, so similar "
-    "references can be grouped and the style can later be rebuilt. Put only what is visible under `observed`; "
+    "references can be grouped and the style can later be rebuilt. Analyse stand-alone graphics, posters, "
+    "photographs and type specimens as visual references in their own right. Describe their medium and composition "
+    "and leave UI components empty when there is no interface. Put only what is visible under `observed`; "
     "put guesses under `inferred`. Tags are short, lowercase and reusable across references. " + UNTRUSTED_RULE
 )
 

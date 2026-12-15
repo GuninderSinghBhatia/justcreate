@@ -9,7 +9,7 @@ import httpx
 import pytest
 from PIL import Image
 from test_llm import HF, Names
-from test_spec import A, board
+from test_spec import A, B, C, board
 from worker import cache, llm, spec
 from worker.jobs import Worker
 from worker.llm import Route, structured
@@ -225,11 +225,54 @@ def test_groq_batches_report_progress_between_batches(monkeypatch):
     assert "body of direction" in shown[0] and "body of layout" not in shown[0]
 
 
+@pytest.mark.parametrize("provider", ["hf", "groq"])
+def test_cluster_job_writes_a_cited_brief_from_website_and_artwork(monkeypatch, provider):
+    b = board()
+    b.focus = spec.Focus(cluster_id="c1", name="Dark Brutalism")
+    b.groups = [("Dark Brutalism", [B, C, A])]
+    b.refs[A]["note"] = "Bring the letter shapes into the hero."
+    b.analyses[A]["observed"] = {"imagery": ["ASCII portrait"], "typography": ["Dense uppercase lettering"]}
+    art_cite = f"[ref:{b.short[A]}]"
+    page_cite = f"[ref:{b.short[B]}]"
+    image = Image.new("RGB", (10, 10))
+    saved = {}
+
+    def fake(settings, task, system, prompt, schema, images=None, **kwargs):
+        assert task == "spec"
+        assert "must add a distinct visual observation or a decision" in system
+        assert "only where a specific cited reference or a known task supports them" in system
+        if "imagery" in schema.model_fields:
+            assert "ASCII portrait" in prompt and "Dense uppercase lettering" in prompt
+            assert "Bring the letter shapes into the hero." in prompt
+            if provider == "hf":
+                assert images == [image]
+                assert f"Attached images in order: {art_cite}." in prompt
+        bodies = {
+            "imagery": f"**Inferred** Build an original two-tone glyph illustration. {art_cite}",
+            "typography": f"**Inferred** Use a tightly tracked condensed display face. {page_cite} {art_cite}",
+        }
+        return schema(**{key: bodies.get(key, "Guidance") for key in schema.model_fields})
+
+    def save(db, user_id, board_id, markdown, kind, sources):
+        saved.update(markdown=markdown, kind=kind, sources=sources)
+
+    monkeypatch.setattr(spec, "load_board", lambda *args: b)
+    monkeypatch.setattr(spec, "load_images", lambda db, board: [(A, image)])
+    monkeypatch.setattr(spec, "spec_routes", lambda settings: [Route(provider, "test")])
+    monkeypatch.setattr(spec, "structured", fake)
+    monkeypatch.setattr(spec, "save_version", save)
+    spec.run_spec_job(replace(HF, hf_images=True), None, "user", b.id, {"cluster_id": "c1"})
+    assert saved["kind"] == "generated" and saved["sources"]["cluster_id"] == "c1"
+    assert saved["sources"]["cited"] == sorted([A, B])
+    assert "Imagery and graphics\n\n**Inferred** Build an original" in saved["markdown"]
+
+
 def test_a_section_rewrite_streams_into_the_current_document(monkeypatch):
     b = board()
     current = spec.assemble(b, {k: f"old {k}" for k, _, _ in spec.SECTIONS})
 
     def fake(settings, task, system, prompt, schema, images=None, route=None, max_tokens=None, on_text=None):
+        assert "Edit for specificity before returning the brief" in system
         on_text('{"markdown": "new pal')
         return schema(markdown="new palette")
 

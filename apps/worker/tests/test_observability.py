@@ -84,6 +84,9 @@ def test_hf_endpoint_must_be_https_except_loopback():
     assert config.secure_url("https://gw.test/v1")
     assert config.secure_url("http://127.0.0.1:9000/v1") and config.secure_url("http://localhost/v1")
     assert not config.secure_url("http://gw.test/v1") and not config.secure_url("ftp://x") and not config.secure_url(None)
+    for invalid in ("https://", "https://[broken", "https://test:bad/v1", "https://me:pass@host.test/v1",
+                    "https://host.test/v1?token=secret", "https://host.test/v1#fragment"):
+        assert not config.secure_url(invalid)
     assert HF.hf_ready
     plain_http = replace(HF, hf_base_url="http://gw.test/v1", groq_api_key="q")
     assert not plain_http.hf_ready and plain_http.provider_for("spec") == "groq"  # key never sent in the clear
@@ -440,16 +443,50 @@ def test_keys_go_to_the_keychain_and_only_a_hint_comes_back(ui_app):
 
 
 def test_settings_validation_and_crash_opt_in(ui_app):
-    client, home, *_ = ui_app
+    client, home, _, _, reloads = ui_app
     sign_in(client)
     assert client.post("/ui/api/settings", json={"HF_BASE_URL": "http://gw.test/v1"}, headers=UI).status_code == 400
     assert client.post("/ui/api/settings", json={"LLM_PROVIDER": "openai"}, headers=UI).status_code == 400
     assert client.post("/ui/api/settings", json={"CRASH_REPORTS": True, "LLM_PROVIDER": "groq"}, headers=UI).json() == {"ok": True}
     assert config.read_saved(home) == {"CRASH_REPORTS": "1", "LLM_PROVIDER": "groq"}
     assert client.get("/ui/api/state", headers=UI).json()["crash"]["enabled"] is True
+    for invalid in ({"CRASH_REPORTS": "false"}, {"HF_BASE_URL": "https://[broken"}, {"HF_MODEL": []},
+                    {"HF_API_KEY": "should-go-to-keychain"}):
+        assert client.post("/ui/api/settings", json={"LLM_PROVIDER": "gemini", **invalid}, headers=UI).status_code == 400
+    assert config.read_saved(home)["LLM_PROVIDER"] == "groq" and len(reloads) == 1
     big = json.dumps({"HF_MODEL": "x" * 20_000})
     assert client.post("/ui/api/settings", content=big, headers=UI).status_code == 413
     assert client.post("/ui/api/settings", content="[1]", headers=UI).status_code == 400
+
+
+def test_crash_opt_out_overrides_env_file_at_the_app_home(ui_app, monkeypatch):
+    client, home, *_ = ui_app
+    root = home / "repo"
+    env_file = root / "apps" / "worker" / ".env"
+    env_file.parent.mkdir(parents=True)
+    env_file.write_text("CRASH_REPORTS=1\n", encoding="utf-8")
+    monkeypatch.setattr(config, "ROOT", root)
+    monkeypatch.setenv("JUSTCREATE_HOME", str(home / "other-home"))
+    sign_in(client)
+    assert client.get("/ui/api/state", headers=UI).json()["crash"]["enabled"] is True
+    assert client.post("/ui/api/settings", json={"CRASH_REPORTS": False}, headers=UI).json() == {"ok": True}
+    assert config.read_saved(home)["CRASH_REPORTS"] == "0"
+    assert client.get("/ui/api/state", headers=UI).json()["crash"]["enabled"] is False
+
+
+def test_provider_clients_follow_credential_changes(monkeypatch):
+    import groq
+    from google import genai
+
+    monkeypatch.setattr(groq, "Groq", lambda **kwargs: kwargs)
+    monkeypatch.setattr(genai, "Client", lambda **kwargs: kwargs)
+    for client, timeouts in ((llm._groq_client, (120, 10)), (llm._gemini_client, (120,))):
+        try:
+            original = client("old-key", *timeouts)
+            assert client("old-key", *timeouts) is original
+            assert client("new-key", *timeouts)["api_key"] == "new-key"
+        finally:
+            client.cache_clear()
 
 
 def test_gateway_sign_in_and_out(ui_app):

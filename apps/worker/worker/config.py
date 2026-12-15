@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -41,6 +43,7 @@ def _read_env_file(path: Path) -> dict[str, str]:
 SETTINGS_KEYS = ("LLM_PROVIDER", "HF_BASE_URL", "HF_MODEL", "HF_IMAGES", "HF_TASKS", "GATEWAY_URL", "GATEWAY_EMAIL",
                  "CRASH_REPORTS")
 SETTINGS_FILE = "settings.json"
+_settings_lock = threading.Lock()
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 
 
@@ -57,7 +60,8 @@ def read_saved(home: Path) -> dict[str, str]:
         return {}
     if not isinstance(raw, dict):
         return {}
-    return {k: str(v) for k, v in raw.items() if k in SETTINGS_KEYS and v not in (None, "")}
+    return {k: value for k, v in raw.items() if k in SETTINGS_KEYS
+            and isinstance(v, (str, int, bool)) and (value := str(v).strip())}
 
 
 def save_settings(home: Path, values: dict[str, str | None]) -> dict[str, str]:
@@ -65,25 +69,31 @@ def save_settings(home: Path, values: dict[str, str | None]) -> dict[str, str]:
     unknown = set(values) - set(SETTINGS_KEYS)
     if unknown:
         raise ValueError(f"not a setting: {', '.join(sorted(unknown))}")
-    saved = read_saved(home)
-    for key, value in values.items():
-        if value in (None, ""):
-            saved.pop(key, None)
-        else:
-            saved[key] = str(value).strip()
-    home.mkdir(parents=True, exist_ok=True)
-    tmp = home / (SETTINGS_FILE + ".tmp")
-    tmp.write_text(json.dumps(saved, indent=1), "utf-8")
-    os.replace(tmp, home / SETTINGS_FILE)
-    return saved
+    with _settings_lock:
+        saved = read_saved(home)
+        for key, value in values.items():
+            if value is not None and (value := value.strip()):
+                saved[key] = value
+            else:
+                saved.pop(key, None)
+        home.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(dir=home, prefix=SETTINGS_FILE + ".", suffix=".tmp")
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(saved, out, indent=1, sort_keys=True)
+            os.replace(tmp, home / SETTINGS_FILE)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return saved
 
 
-def _env(desktop: bool = False) -> dict[str, str]:
+def _env(desktop: bool = False, home: Path | None = None) -> dict[str, str]:
     merged = _read_env_file(ROOT / "apps" / "web" / ".env.local")
     merged.update(_read_env_file(ROOT / "apps" / "worker" / ".env"))
     shell = {k: v for k, v in os.environ.items() if v}
     if desktop:
-        merged.update(read_saved(home_dir({**merged, **shell})))
+        merged.update(read_saved(home if home is not None else home_dir({**merged, **shell})))
     merged.update(shell)
     if desktop:
         from . import keychain
@@ -95,9 +105,14 @@ def _env(desktop: bool = False) -> dict[str, str]:
 
 def secure_url(url: str | None) -> bool:
     """HTTPS only, except to this machine (a local mock or gateway in development)."""
-    if not url:
+    if not url or any(c.isspace() or c in "?#\\" or ord(c) < 32 for c in url):
         return False
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+        if not parts.hostname or parts.username is not None or parts.port == 0:
+            return False
+    except ValueError:
+        return False
     return parts.scheme == "https" or (parts.scheme == "http" and parts.hostname in LOOPBACK)
 
 
@@ -220,12 +235,12 @@ class Settings:
         )
 
 
-def load_settings(require_supabase: bool = True, desktop: bool = False) -> Settings:
+def load_settings(require_supabase: bool = True, desktop: bool = False, *, home: Path | None = None) -> Settings:
     """require_supabase=False: the desktop app, which keeps everything local and never calls Supabase.
     desktop=True: also settings.json and the keychain (see the module docstring)."""
     from .logs import add_secret
 
-    env = _env(desktop=True) if desktop else _env()
+    env = _env(desktop=True, home=home) if desktop else _env()
     add_secret(*(env.get(k) for k in ("ANTHROPIC_API_KEY", "GROQ_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
                                       "HF_API_KEY", "SUPABASE_SECRET_KEY")))
     url = env.get("SUPABASE_URL") or env.get("NEXT_PUBLIC_SUPABASE_URL") or ""
@@ -273,7 +288,7 @@ def load_settings(require_supabase: bool = True, desktop: bool = False) -> Setti
         worker_concurrency=max(1, int(env.get("WORKER_CONCURRENCY", "2"))),
         llm_cache_path=env.get("LLM_CACHE_PATH") or str(Path.home() / "JustCreate" / "llm_cache.db"),
         llm_cache_ttl_days=float(env.get("LLM_CACHE_TTL_DAYS", "30")),
-        local_home=str(Path(env.get("JUSTCREATE_HOME") or Path.home() / "JustCreate").expanduser()),
+        local_home=str(home if home is not None else home_dir(env)),
         local_store=env.get("LOCAL_STORE", "").strip().lower() in ("1", "true", "yes"),
         sync_max_image_bytes=int(float(env.get("SYNC_MAX_IMAGE_MB", "50")) * 1_000_000),
         measure_fonts=env.get("MEASURE_FONTS", "1").strip().lower() not in ("0", "false", "no"),

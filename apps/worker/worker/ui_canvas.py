@@ -29,6 +29,7 @@ from typing import Any, Callable
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
+from . import chatgpt_plan
 from .localdb import LOCAL_USER, LocalDB
 from .queue import PRIORITY_USER, QueueFull
 from .store import NotFound
@@ -340,6 +341,9 @@ def mount(app: Any, *, store, queue, signed_in: Callable[[Request], None], cooki
                          "thumbs": [f"/ui/img/{m['reference_id']}" for m in x["members"] if m["reference_id"] in on][:6],
                          "hasDoc": x["id"] in documented} for x in clusters]
         sources = (current or {}).get("sources") or {}
+        account = chatgpt_plan.profile(store.home)
+        models = [{"id": "chatgpt:" + model["id"], "label": "ChatGPT plan · " + model["label"]}
+                  for model in account["models"]]
         return {
             "boardId": bid, "boardName": b["name"],
             "scope": next((x for x in cluster_list if x["id"] == scope_id), None),
@@ -347,6 +351,7 @@ def mount(app: Any, *, store, queue, signed_in: Callable[[Request], None], cooki
             "markdown": markdown,
             "version": {"version": current["version"], "kind": current["kind"], "createdAt": current["created_at"]} if current else None,
             "fallbackReason": sources.get("fallback_reason") if current and current["kind"] == "draft" else None,
+            "generationModels": models,
             "versions": [{"version": s["version"], "kind": s["kind"], "createdAt": s["created_at"]} for s in versions],
             "clusters": cluster_list, "refs": refs,
             "job": {"status": job["status"], "error": job.get("error"), "section": (job.get("params") or {}).get("section"),
@@ -486,25 +491,38 @@ def mount(app: Any, *, store, queue, signed_in: Callable[[Request], None], cooki
             raise UserError("Another design.md is being written for this board. Try again when it's done.")
         return status
 
-    def act_generate_spec(board_id: str, cluster_ids: list, cluster_id: str | None = None, fresh: bool = False) -> str:
+    def generation_params(choice: str | None) -> dict:
+        if choice in (None, ""):
+            return {}
+        if isinstance(choice, str) and choice.startswith("chatgpt:"):
+            model = choice.removeprefix("chatgpt:")
+            profile = chatgpt_plan.profile(store.home)
+            if profile["connected"] and model in {m["id"] for m in profile["models"]}:
+                return {"spec_provider": "chatgpt", "spec_model": model, "spec_account": profile["account"]}
+        raise UserError("Connect your ChatGPT plan in Settings and choose an available model.")
+
+    def act_generate_spec(board_id: str, cluster_ids: list, cluster_id: str | None = None, fresh: bool = False,
+                          choice: str | None = None) -> str:
         board_or_404(board_id)
         if cluster_id:
             own_cluster(cluster_id, board_id)
         focus = [str(i) for i in (cluster_ids if isinstance(cluster_ids, list) else [])][:50]
         result = queue_spec(board_id, {**({"cluster_id": cluster_id} if cluster_id else {"cluster_ids": focus}),
-                                       **({"fresh": True} if fresh is True else {})})
+                                       **({"fresh": True} if fresh is True else {}), **generation_params(choice)})
         if cluster_id:  # a cluster with its own design.md is kept by re-clustering
             for c in db.select("clusters", {"id": f"eq.{cluster_id}", "status": "eq.suggested", "select": "id"}):
                 db.update("clusters", {"id": f"eq.{c['id']}"}, {"status": "accepted"})
         return result
 
-    def act_regenerate_section(board_id: str, section: str, cluster_id: str | None = None) -> str:
+    def act_regenerate_section(board_id: str, section: str, cluster_id: str | None = None,
+                               choice: str | None = None) -> str:
         if section not in SPEC_SECTIONS:
             raise UserError("Unknown section")
         board_or_404(board_id)
         if cluster_id:
             own_cluster(cluster_id, board_id)
-        return queue_spec(board_id, {"section": section, **({"cluster_id": cluster_id} if cluster_id else {})})
+        return queue_spec(board_id, {"section": section, **({"cluster_id": cluster_id} if cluster_id else {}),
+                                     **generation_params(choice)})
 
     def act_save_spec_edit(board_id: str, markdown: str, cluster_id: str | None = None) -> int:
         if not isinstance(markdown, str):

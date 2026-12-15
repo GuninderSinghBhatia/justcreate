@@ -13,13 +13,14 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, TypeVar
 
 import httpx
 from PIL import Image
 from pydantic import BaseModel, ValidationError
 
-from . import cache, metrics, reliability
+from . import cache, chatgpt_plan, metrics, reliability
 from .config import Settings
 
 log = logging.getLogger(__name__)
@@ -48,6 +49,7 @@ class Route:
     """Which provider and model one call goes to."""
     provider: str
     model: str
+    account: str | None = None
 
 
 def _model(settings: Settings, provider: str | None, task: str) -> str:
@@ -96,6 +98,10 @@ def structured(settings: Settings, task: str, system: str, text: str, schema: ty
     if not chain:
         raise RuntimeError("no LLM provider configured")
     for n, r in enumerate(chain):
+        if r.provider == "chatgpt":
+            # Plan-backed requests are scoped to the connected account and bypass the shared cache.
+            with metrics.llm_call(r.provider, r.model, task):
+                return _call(settings, r, task, system, text, schema, images, max_tokens, on_text)
         cache_key = cache.key(r.provider, r.model, task, system, text, schema, images, max_tokens)
         if (hit := cache.get(settings, cache_key, schema)) is not None:
             log.info("%s answer for %s from the cache", task, r.model)
@@ -182,6 +188,17 @@ def _call(settings: Settings, route: Route, task: str, system: str, text: str, s
         jpegs = [_jpeg(i) for i in images or []] if settings.hf_images else []
         return _hf(settings, model, task, system, text, schema, jpegs, max_tokens, on_text)
     jpegs = [_jpeg(i) for i in images or []]
+    if provider == "chatgpt":
+        format_instruction = f"\nReturn only a JSON object matching this schema: {json.dumps(schema.model_json_schema())}"
+        content = [{"type": "input_text", "text": text}]
+        content.extend({"type": "input_image", "detail": "auto",
+                        "image_url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")} for jpeg in jpegs)
+        output = chatgpt_plan.complete(Path(settings.local_home), route.account or "", model, system + format_instruction,
+                                      content, timeout(settings), on_text)
+        try:
+            return schema.model_validate_json(FENCE.sub("", output.strip()))
+        except ValidationError:
+            raise chatgpt_plan.PlanError("ChatGPT returned an invalid document. Regenerate or choose another model.") from None
     if provider == "anthropic":
         return _claude(settings, model, task, system, text, schema, jpegs)
     if provider == "gemini":

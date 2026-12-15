@@ -56,7 +56,7 @@ def _keyring():
 
 
 def _check(name: str) -> None:
-    if name not in SECRET_NAMES:
+    if name not in (*SECRET_NAMES, "CHATGPT_VAULT_KEY"):
         raise ValueError(f"not a secret this app stores: {name}")
 
 

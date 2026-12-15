@@ -15,7 +15,7 @@ import httpx
 import pytest
 from PIL import Image, ImageDraw
 
-from worker import config, design, embed, jobs, llm, measure, metrics, model_prompt, spec, vision
+from worker import chatgpt_plan, config, design, embed, jobs, llm, measure, metrics, model_prompt, spec, vision
 from worker.localdb import LOCAL_USER, LocalDB, LocalDBError
 from worker.queue import SqliteQueue
 from worker.store import LocalStore
@@ -219,6 +219,38 @@ def test_capture_to_analysis_clusters_and_design_md_on_the_local_store(local, mo
     worker.run_due()
     latest = spec.latest_spec(db, board["id"])
     assert latest and latest["markdown"].startswith("#")
+
+
+def test_personal_chatgpt_model_saves_a_cluster_spec_and_surfaces_plan_errors(local, monkeypatch):
+    settings, store, queue, db = local
+    settings = dataclasses.replace(settings, local_store=True)
+    sync = SyncService(store, settings, queue=queue, analyze=False)
+    image_id = sync.handle(capture(page()))["image_id"]
+    board_id = store.inbox()["id"]
+    [cluster] = db.insert("clusters", {"board_id": board_id, "name": "Example", "status": "accepted", "source": "user"})
+    db.insert("cluster_members", [{"cluster_id": cluster["id"], "reference_id": image_id, "score": 1}])
+    params = {"cluster_id": cluster["id"], "spec_provider": "chatgpt", "spec_model": "gpt",
+              "spec_account": "client"}
+
+    def complete(home, account, model, system, content, timeout, on_text):
+        assert home == store.home and account == "client" and model == "gpt"
+        assert any(part["type"] == "input_image" for part in content)
+        return json.dumps({key: "Model-written guidance." for key in spec.TITLE})
+
+    monkeypatch.setattr(chatgpt_plan, "complete", complete)
+    spec.run_spec_job(settings, db, LOCAL_USER, board_id, params)
+    latest = spec.latest_spec(db, board_id, cluster["id"])
+    assert "Model-written guidance." in latest["markdown"]
+    [version] = db.select("design_specs", {"board_id": f"eq.{board_id}", "select": "sources"})
+    assert version["sources"]["provider"] == "chatgpt"
+
+    def quota(*_args):
+        raise chatgpt_plan.PlanError("Check Manage usage.")
+
+    monkeypatch.setattr(chatgpt_plan, "complete", quota)
+    with pytest.raises(chatgpt_plan.PlanError, match="Manage usage"):
+        spec.run_spec_job(settings, db, LOCAL_USER, board_id, params)
+    assert spec.latest_spec(db, board_id, cluster["id"])["version"] == latest["version"]
 
 
 @pytest.fixture

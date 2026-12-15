@@ -10,6 +10,7 @@ const KEY_LABELS = {
 };
 const $ = (sel) => document.querySelector(sel);
 let followTimer = null;
+let chatgptTimer = null;
 
 async function api(path, body) {
   const init = { headers: { "X-JustCreate-UI": "1" }, credentials: "same-origin" };
@@ -63,6 +64,7 @@ const ms = (v) => (v === null || v === undefined ? null : v >= 1000 ? `${(v / 10
 
 async function loadState() {
   const s = await api("/ui/api/state");
+  await loadChatGPT(s.keychain);
   $("#version").textContent = `v${s.version}`;
   $("#gateway-in").hidden = !s.gateway.signed_in;
   $("#gateway-form").hidden = s.gateway.signed_in;
@@ -117,6 +119,55 @@ async function loadState() {
     ? `${s.crash.pending} report(s) waiting.${s.crash.url_set ? "" : " No report address is set in this build."}`
     : "";
 }
+
+async function loadChatGPT(keychainAvailable = true) {
+  clearTimeout(chatgptTimer);
+  const account = await api("/ui/api/chatgpt");
+  $("#chatgpt-connect").disabled = account.pending || !keychainAvailable;
+  $("#chatgpt-connect").textContent = account.connected ? "Reconnect ChatGPT" : "Sign in with ChatGPT";
+  $("#chatgpt-new-account").hidden = account.connected || !account.registered;
+  $("#chatgpt-new-account").disabled = account.pending || !keychainAvailable;
+  $("#chatgpt-disconnect").hidden = !account.connected;
+  $("#chatgpt-disconnect").disabled = account.pending;
+  $("#chatgpt-usage").hidden = !account.connected;
+  $("#chatgpt-status").textContent = account.pending
+    ? "Finish signing in and approving plan usage in your browser."
+    : account.error || (account.connected
+      ? `Connected${account.email ? ` as ${account.email}` : ""}. ${account.has_models ? "ChatGPT plan usage is enabled." : "No models are available for this account."}`
+      : "ChatGPT is disconnected.");
+  if (account.pending) {
+    chatgptTimer = setTimeout(() => loadChatGPT(keychainAvailable).catch((err) => flash(err.message, true)), 1500);
+  }
+}
+
+async function connectChatGPT(event) {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const path = button.id === "chatgpt-new-account" ? "/ui/api/chatgpt/connect?new_account=true" : "/ui/api/chatgpt/connect";
+    await api(path, {});
+    await loadChatGPT();
+  } catch (err) {
+    button.disabled = false;
+    flash(err.message, true);
+  }
+}
+
+$("#chatgpt-connect").addEventListener("click", connectChatGPT);
+$("#chatgpt-new-account").addEventListener("click", connectChatGPT);
+
+$("#chatgpt-disconnect").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const result = await api("/ui/api/chatgpt/disconnect", {});
+    await loadChatGPT();
+    if (!result.revoked) flash("Disconnected locally. Check ChatGPT settings to revoke remote access.", true);
+  } catch (err) {
+    button.disabled = false;
+    flash(err.message, true);
+  }
+});
 
 async function saveKey(name, value) {
   try {
@@ -243,6 +294,7 @@ function show(tab) {
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".panel").forEach((p) => (p.hidden = p.id !== tab));
   clearInterval(followTimer);
+  clearTimeout(chatgptTimer);
   JCBoard.stop();
   const load = { boards: JCBoard.load, tools: JCTools.load, settings: loadState, metrics: loadMetrics, logs: loadLogs }[tab];
   load().catch((err) => flash(err.message, true));

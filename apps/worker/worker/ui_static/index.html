@@ -91,8 +91,20 @@
       </article>
 
       <article>
+        <h2>ChatGPT plan</h2>
+        <p class="muted">Use an eligible ChatGPT plan to generate design.md. Choose a ChatGPT model in the document editor after connecting.</p>
+        <p id="chatgpt-status" role="status"></p>
+        <div class="row">
+          <button id="chatgpt-connect" type="button">Sign in with ChatGPT</button>
+          <button id="chatgpt-new-account" type="button" hidden>Use a different ChatGPT account</button>
+          <button id="chatgpt-disconnect" type="button" hidden>Disconnect</button>
+          <a id="chatgpt-usage" href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer" hidden>Manage usage</a>
+        </div>
+      </article>
+
+      <article>
         <h2>Your own API keys</h2>
-        <p class="muted">Used for image analysis, and as the fallback when the model above is unavailable. Stored in your system keychain, never in a file.</p>
+        <p class="muted">Used for image analysis and the default model configuration. API keys are stored in your system keychain.</p>
         <p id="no-keychain" class="warn" hidden>No system keychain is available on this computer, so keys can't be saved.</p>
         <div id="keys"></div>
       </article>

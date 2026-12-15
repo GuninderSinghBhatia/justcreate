@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 import numpy as np
 from PIL import Image
 
-from . import design, logs, measure, metrics, network, refine, reliability, vision
+from . import chatgpt_plan, design, logs, measure, metrics, network, refine, reliability, vision
 from .cluster import (
     LEGACY_WEIGHTS,
     SIM_WEIGHTS,
@@ -190,7 +190,12 @@ class Worker:
     def _run_once(self, job: dict) -> None:
         started = time.monotonic()
         try:
-            if job["kind"] in ("spec", "design"):
+            params = job.get("params") or {}
+            personal = params.get("spec_provider") if job["kind"] == "spec" and self.settings.local_store else None
+            if personal == "chatgpt":
+                if not network.reachable("api.openai.com", 443):
+                    raise Defer(network.WAITING, network.WAIT_SECONDS)
+            elif not personal and job["kind"] in ("spec", "design"):
                 self._need_network(job["kind"])
             if job["kind"] == "analyze":
                 self.analyze(job["user_id"], job["reference_id"])
@@ -226,7 +231,7 @@ class Worker:
             log.info("job %s %s deferred: %s", job["kind"], job["id"], wait)
         except Exception as err:  # noqa: BLE001 - one bad job must not stop the worker
             metrics.job_done(job["kind"], False, time.monotonic() - started)
-            final = job["attempts"] >= self.settings.max_attempts
+            final = isinstance(err, chatgpt_plan.PlanError) or job["attempts"] >= self.settings.max_attempts
             if final:  # dead letter: not claimed again until someone retries it (`python -m worker retry`)
                 log.exception("job %s %s failed for good after %d attempts", job["kind"], job["id"], job["attempts"])
             else:

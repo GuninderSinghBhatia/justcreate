@@ -25,7 +25,7 @@ from PIL import Image
 from pydantic import BaseModel, Field, create_model
 from sklearn.cluster import KMeans
 
-from . import cache, design, measure, metrics
+from . import cache, chatgpt_plan, design, measure, metrics
 from .config import Settings
 from .db import Supabase, in_list, owned_path
 from .llm import THINK, UNTRUSTED_RULE, Route, prompt_budget, routes, structured, untrusted
@@ -182,22 +182,34 @@ def _run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str,
     board = load_board(db, user_id, board_id, params.get("cluster_ids") or [], scope)
     if not board.refs:
         raise RuntimeError("this cluster has no references" if scope else "board has no references")
-    if model_writes_cluster(settings, params):
+    selected = params.get("spec_provider") if settings.local_store else None
+    route = None
+    if selected == "chatgpt":
+        route = Route("chatgpt", params["spec_model"], params["spec_account"])
+    elif selected:
+        raise chatgpt_plan.PlanError("Choose an available model and queue generation again.")
+    if route is None and model_writes_cluster(settings, params):
         _write_cluster_with_model(settings, db, user_id, board, job_id, progress)
         return
+
+    def write(call):
+        if route:
+            return call(route), route.model, None, None
+        return _with_fallback(settings, call)
+
     section = params.get("section")
     if section:
         current = latest_spec(db, board_id, scope)
         if not current:
             section = None  # nothing to patch yet: generate the whole document
     if section:
-        body, model, reason, fallback_from = _with_fallback(settings, lambda r: regenerate_section(settings, board, current["markdown"], section, r, progress))
+        body, model, reason, fallback_from = write(lambda r: regenerate_section(settings, board, current["markdown"], section, r, progress))
         if body is None:
             raise RuntimeError(f"couldn't rewrite the section: {reason}")
         markdown = replace_section(current["markdown"], TITLE[section], clean_body(body, board, TITLE[section]))
         kind, extra = "section", {"section": section, **({"fallback_from": fallback_from} if fallback_from else {})}
     else:
-        sections, model, reason, fallback_from = _with_fallback(settings, lambda r: generate_sections(settings, db, board, r, progress))
+        sections, model, reason, fallback_from = write(lambda r: generate_sections(settings, db, board, r, progress))
         if sections is None:
             sections, model, kind = draft_sections(board), "draft-v1", "draft"
             extra = {"fallback_reason": reason}
@@ -208,6 +220,7 @@ def _run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str,
     save_version(db, user_id, board_id, markdown, kind, {
         **extra, **({"job_id": job_id} if job_id else {}), **({"cluster_id": scope} if scope else {}), "model": model, "cluster_ids": params.get("cluster_ids") or [],
         "cited": sorted({board.long[s] for s in CITE.findall(markdown) if s in board.long}),
+        **({"provider": route.provider} if route else {}),
     })
 
 

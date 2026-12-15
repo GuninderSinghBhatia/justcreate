@@ -28,7 +28,7 @@ import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
-from . import config, crash, keychain, logs, metrics
+from . import chatgpt_plan, config, crash, keychain, logs, metrics
 from .version import APP_NAME, APP_VERSION
 
 log = logging.getLogger(__name__)
@@ -128,6 +128,7 @@ def mount(app: Any, *, home: Path, token: str, store=None, reload: Callable[[], 
     """Adds /ui/* to the desktop app. `reload` is called after a settings change (re-reads them)."""
     sessions = sessions or Sessions()
     log_file = home / "logs" / "app.log"
+    chatgpt = chatgpt_plan.Login(home)
 
     def local_only(request: Request) -> None:
         host = urlsplit("//" + (request.headers.get("host") or "")).hostname
@@ -239,6 +240,31 @@ def mount(app: Any, *, home: Path, token: str, store=None, reload: Callable[[], 
         changed()
         log.info("settings changed: %s", ", ".join(sorted(values)) or "nothing")
         return {"ok": True}
+
+    @app.get("/ui/api/chatgpt")
+    def chatgpt_status(request: Request) -> dict:
+        signed_in(request)
+        return chatgpt.state()
+
+    @app.post("/ui/api/chatgpt/connect")
+    def chatgpt_connect(request: Request, new_account: bool = False) -> dict:
+        signed_in(request)
+        try:
+            chatgpt.start(new_account=new_account)
+        except keychain.KeychainUnavailable as err:
+            raise HTTPException(409, "Unlock your system keychain before connecting ChatGPT.") from err
+        except chatgpt_plan.PlanError as err:
+            raise HTTPException(409, str(err)) from err
+        return chatgpt.state()
+
+    @app.post("/ui/api/chatgpt/disconnect")
+    def chatgpt_disconnect(request: Request) -> dict:
+        signed_in(request)
+        try:
+            confirmed = chatgpt.disconnect()
+        except chatgpt_plan.PlanError as err:
+            raise HTTPException(409, str(err)) from err
+        return {"revoked": confirmed}
 
     @app.post("/ui/api/keys")
     async def save_key(request: Request):

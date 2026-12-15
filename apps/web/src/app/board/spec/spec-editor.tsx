@@ -60,6 +60,7 @@ export function SpecEditor({
   refs,
   job,
   busyElsewhere,
+  personalGeneration,
 }: {
   boardId: string;
   boardName: string;
@@ -76,6 +77,13 @@ export function SpecEditor({
   job: { status: string; error: string | null; section: string | null; partial: string | null } | null;
   /** Another of the board's documents is being written (one at a time per board). */
   busyElsewhere: string | null;
+  personalGeneration?: {
+    models: { id: string; label: string }[];
+    model: string;
+    select: (model: string) => void;
+    generate: (clusterIds: string[], fresh: boolean) => Promise<unknown>;
+    rewrite: (section: SpecSectionKey) => Promise<unknown>;
+  };
 }) {
   const router = useRouter();
   const pathname = usePathname();
@@ -120,8 +128,13 @@ export function SpecEditor({
   const scopeId = scope?.id;
   // Regenerate (a version exists) asks for a new take: no cached model answers.
   const generate = (clusterIds: string[]) =>
-    run(() => generateSpec(boardId, clusterIds, scopeId, versions.length > 0), "Queued: the page updates when it's ready.");
-  const rewrite = (key: SpecSectionKey) => run(() => regenerateSection(boardId, key, scopeId), `Rewriting “${SECTION_TITLE[key]}”…`);
+    run(() => personalGeneration
+      ? personalGeneration.generate(clusterIds, versions.length > 0)
+      : generateSpec(boardId, clusterIds, scopeId, versions.length > 0), "Queued: the page updates when it's ready.");
+  const rewrite = (key: SpecSectionKey) => run(
+    () => personalGeneration ? personalGeneration.rewrite(key) : regenerateSection(boardId, key, scopeId),
+    `Rewriting “${SECTION_TITLE[key]}”…`,
+  );
   const openScope = (clusterId: string) => router.push(clusterId ? `${pathname}?c=${clusterId}` : pathname);
 
   const download = () => {
@@ -286,6 +299,29 @@ export function SpecEditor({
           </>
         }
       />
+
+      {personalGeneration && (
+        <div className="flex flex-wrap items-center gap-3 border-b border-foreground/10 px-4 py-2 text-sm">
+          <label className="flex items-center gap-2">
+            Write with
+            <BarSelect
+              value={personalGeneration.model}
+              onChange={(event) => personalGeneration.select(event.target.value)}
+              disabled={pending || running || Boolean(busyElsewhere)}
+            >
+              <option value="">Default model</option>
+              {personalGeneration.model && !personalGeneration.models.some((model) => model.id === personalGeneration.model) && (
+                <option value={personalGeneration.model}>Selected model unavailable</option>
+              )}
+              {personalGeneration.models.map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}
+            </BarSelect>
+          </label>
+          <a className="text-foreground/70 underline hover:text-foreground" href="/ui/#settings">Manage AI connections</a>
+          {personalGeneration.model && (
+            <span className="text-foreground/60">Generation sends reference context to the selected provider.</span>
+          )}
+        </div>
+      )}
 
       <Banner
         running={running}

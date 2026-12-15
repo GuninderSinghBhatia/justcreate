@@ -3,7 +3,7 @@ import type { Board, BoardItem } from "@justcreate/shared";
 import { BoardWorkspace } from "@/app/board/board-workspace";
 import { SpecEditor } from "@/app/board/spec/spec-editor";
 import type { ClusterWithMembers } from "@/components/cluster-panel";
-import { api, currentBoard, onRefresh, setCurrentBoard } from "./api";
+import { action, api, currentBoard, onRefresh, setCurrentBoard } from "./api";
 import { setBoards, type BoardSummary } from "./boards";
 import { AutoRefresh } from "./shims/auto-refresh";
 import { usePathname, useSearchParams } from "./shims/navigation";
@@ -86,9 +86,13 @@ function BoardPage() {
   );
 }
 
-type SpecData = React.ComponentProps<typeof SpecEditor> & { key: string };
+type SpecData = Omit<React.ComponentProps<typeof SpecEditor>, "personalGeneration"> & {
+  key: string;
+  generationModels: { id: string; label: string }[];
+};
 
 function SpecPage() {
+  const [model, setModel] = useState("");
   const params = useSearchParams();
   const c = params.get("c") ?? "";
   const v = params.get("v") ?? "";
@@ -99,10 +103,20 @@ function SpecPage() {
     return api<SpecData>(`/ui/api/spec-page?${q}`);
   }, [c, v]);
   if (!data) return <Placeholder error={error} />;
-  const { key, ...props } = data;
+  const { key, generationModels, ...props } = data;
   return (
     <div className="flex h-dvh flex-col">
-      <SpecEditor key={key} {...props} />
+      <SpecEditor
+        key={key}
+        {...props}
+        personalGeneration={{
+          models: generationModels,
+          model,
+          select: setModel,
+          generate: (clusterIds, fresh) => action("generateSpec", props.boardId, clusterIds, props.scope?.id, fresh, model),
+          rewrite: (section) => action("regenerateSection", props.boardId, section, props.scope?.id, model),
+        }}
+      />
     </div>
   );
 }

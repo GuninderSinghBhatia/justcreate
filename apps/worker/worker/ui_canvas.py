@@ -29,7 +29,8 @@ from typing import Any, Callable
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 
-from . import chatgpt_plan
+from . import chatgpt_plan, generation, spec
+from .config import Settings
 from .localdb import LOCAL_USER, LocalDB
 from .queue import PRIORITY_USER, QueueFull
 from .store import NotFound
@@ -86,7 +87,8 @@ def free_spot(boxes: list[dict], w: float, h: float, rng: random.Random = random
 
 
 def mount(app: Any, *, store, queue, signed_in: Callable[[Request], None], cookie_ok: Callable[[Request], bool],
-          headers: dict, wake: Callable[[], None] | None = None, app_dir: Path = APP_DIR) -> None:
+          headers: dict, model_settings: Callable[[], Settings], wake: Callable[[], None] | None = None,
+          app_dir: Path = APP_DIR) -> None:
     db = LocalDB(store)
     page_headers = {**headers, "Content-Security-Policy": PAGE_CSP}
 
@@ -341,20 +343,23 @@ def mount(app: Any, *, store, queue, signed_in: Callable[[Request], None], cooki
                          "thumbs": [f"/ui/img/{m['reference_id']}" for m in x["members"] if m["reference_id"] in on][:6],
                          "hasDoc": x["id"] in documented} for x in clusters]
         sources = (current or {}).get("sources") or {}
-        account = chatgpt_plan.profile(store.home)
-        models = [{"id": "chatgpt:" + model["id"], "label": "ChatGPT plan · " + model["label"]}
-                  for model in account["models"]]
+        settings = model_settings()
+        _, models = generation.catalog(settings, store.home)
+        default_routes = spec.spec_routes(settings)
         return {
             "boardId": bid, "boardName": b["name"],
             "scope": next((x for x in cluster_list if x["id"] == scope_id), None),
             "referenceCount": len(scope["members"]) if scope else len(images),
             "markdown": markdown,
-            "version": {"version": current["version"], "kind": current["kind"], "createdAt": current["created_at"]} if current else None,
+            "version": {"version": current["version"], "kind": current["kind"], "createdAt": current["created_at"],
+                        "model": sources.get("model")} if current else None,
             "fallbackReason": sources.get("fallback_reason") if current and current["kind"] == "draft" else None,
             "generationModels": models,
+            "defaultModel": default_routes[0].model if default_routes else None,
             "versions": [{"version": s["version"], "kind": s["kind"], "createdAt": s["created_at"]} for s in versions],
             "clusters": cluster_list, "refs": refs,
             "job": {"status": job["status"], "error": job.get("error"), "section": (job.get("params") or {}).get("section"),
+                    "model": (job.get("params") or {}).get("spec_model"),
                     "partial": job.get("partial") if job_open else None} if job and job_scope == scope_id else None,
             "busyElsewhere": (next((x["name"] for x in cluster_list if x["id"] == job_scope), "another cluster")
                               if job_scope else "the whole board") if job_open and job_scope != scope_id else None,
@@ -492,14 +497,10 @@ def mount(app: Any, *, store, queue, signed_in: Callable[[Request], None], cooki
         return status
 
     def generation_params(choice: str | None) -> dict:
-        if choice in (None, ""):
-            return {}
-        if isinstance(choice, str) and choice.startswith("chatgpt:"):
-            model = choice.removeprefix("chatgpt:")
-            profile = chatgpt_plan.profile(store.home)
-            if profile["connected"] and model in {m["id"] for m in profile["models"]}:
-                return {"spec_provider": "chatgpt", "spec_model": model, "spec_account": profile["account"]}
-        raise UserError("Connect your ChatGPT plan in Settings and choose an available model.")
+        try:
+            return generation.params(model_settings(), store.home, choice)
+        except chatgpt_plan.PlanError as err:
+            raise UserError(str(err)) from err
 
     def act_generate_spec(board_id: str, cluster_ids: list, cluster_id: str | None = None, fresh: bool = False,
                           choice: str | None = None) -> str:
@@ -564,11 +565,13 @@ def mount(app: Any, *, store, queue, signed_in: Callable[[Request], None], cooki
         fn = actions.get(name)
         if fn is None:
             raise HTTPException(404, "no such action")
-        from .ui import _json
+        from .ui import _json, _thread
 
         body = await _json(request) if int(request.headers.get("content-length") or 0) else {}
         args = body.get("args") if isinstance(body.get("args"), list) else []
         try:
+            if name in ("generateSpec", "regenerateSection"):
+                return {"ok": await _thread(fn, *args)}
             return {"ok": fn(*args)}
         except UserError as err:
             return {"error": str(err)}

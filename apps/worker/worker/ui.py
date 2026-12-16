@@ -154,11 +154,16 @@ def mount(app: Any, *, home: Path, token: str, store=None, reload: Callable[[], 
     if store is not None and queue is not None:
         from . import ui_board
 
+        def model_settings() -> config.Settings:
+            return (getattr(app.state, "settings", None)
+                    or config.load_settings(require_supabase=False, desktop=True, home=home))
+
         ui_board.mount(app, store=store, queue=queue, signed_in=signed_in, cookie_ok=cookie_ok, headers=HEADERS, wake=wake,
-                       events=events)
+                       events=events, model_settings=model_settings)
         from . import ui_canvas
 
-        ui_canvas.mount(app, store=store, queue=queue, signed_in=signed_in, cookie_ok=cookie_ok, headers=HEADERS, wake=wake)
+        ui_canvas.mount(app, store=store, queue=queue, signed_in=signed_in, cookie_ok=cookie_ok, headers=HEADERS, wake=wake,
+                        model_settings=model_settings)
 
     @app.post("/ui/session")
     def new_session(request: Request) -> dict:

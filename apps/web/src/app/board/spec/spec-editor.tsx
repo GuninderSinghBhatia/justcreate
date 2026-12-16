@@ -14,6 +14,7 @@ interface VersionInfo {
   version: number;
   kind: string;
   createdAt: string;
+  model?: string | null;
 }
 
 export interface CitedRef {
@@ -74,11 +75,12 @@ export function SpecEditor({
   clusters: ClusterInfo[];
   refs: Record<string, CitedRef>;
   /** `partial`: the document so far while the worker writes it (streamed), else null. */
-  job: { status: string; error: string | null; section: string | null; partial: string | null } | null;
+  job: { status: string; error: string | null; section: string | null; partial: string | null; model?: string | null } | null;
   /** Another of the board's documents is being written (one at a time per board). */
   busyElsewhere: string | null;
   personalGeneration?: {
     models: { id: string; label: string }[];
+    defaultModel: string | null;
     model: string;
     select: (model: string) => void;
     generate: (clusterIds: string[], fresh: boolean) => Promise<unknown>;
@@ -208,6 +210,18 @@ export function SpecEditor({
   };
   const urlTransform = (url: string) => (url.startsWith("ref:") ? (refs[url.slice(4)]?.thumb ?? "") : defaultUrlTransform(url));
 
+  const generateButton = (
+    <BarButton
+      primary
+      icon={BarIcon.sparkle}
+      disabled={pending || running || dirty || Boolean(busyElsewhere)}
+      title={dirty ? "Save or discard your edits first" : busyElsewhere ? `Writing ${busyElsewhere}'s design.md first` : undefined}
+      onClick={() => generate([])}
+    >
+      {versions.length ? "Regenerate" : "Generate"}
+    </BarButton>
+  );
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {(running || busyElsewhere) && <AutoRefresh intervalMs={streaming ? 2500 : 4000} />}
@@ -284,18 +298,7 @@ export function SpecEditor({
                 <BarDivider />
               </>
             )}
-            {scope ? (
-              // A cluster's own design.md is written from that cluster: nothing to pick.
-              <BarButton
-                primary
-                icon={BarIcon.sparkle}
-                disabled={pending || running || dirty || Boolean(busyElsewhere)}
-                title={dirty ? "Save or discard your edits first" : busyElsewhere ? `Writing ${busyElsewhere}'s design.md first` : undefined}
-                onClick={() => generate([])}
-              >
-                {versions.length ? "Regenerate" : "Generate"}
-              </BarButton>
-            ) : null}
+            {scope && !personalGeneration && generateButton}
           </>
         }
       />
@@ -308,19 +311,25 @@ export function SpecEditor({
               value={personalGeneration.model}
               onChange={(event) => personalGeneration.select(event.target.value)}
               disabled={pending || running || Boolean(busyElsewhere)}
+              className="max-w-64"
             >
-              <option value="">Default model</option>
+              <option value="">{personalGeneration.defaultModel ? `Auto · ${personalGeneration.defaultModel}` : "Auto · no model configured"}</option>
               {personalGeneration.model && !personalGeneration.models.some((model) => model.id === personalGeneration.model) && (
                 <option value={personalGeneration.model}>Selected model unavailable</option>
               )}
               {personalGeneration.models.map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}
             </BarSelect>
           </label>
+          {versions.length > 0 && referenceCount > 0 && generateButton}
           <a className="text-foreground/70 underline hover:text-foreground" href="/ui/#settings">Manage AI connections</a>
-          {personalGeneration.model && (
-            <span className="text-foreground/60">Generation sends reference context to the selected provider.</span>
-          )}
         </div>
+      )}
+      {((running && job?.model) || (!running && version?.model && version.kind !== "draft")) && (
+        <p className="break-words border-b border-foreground/10 px-4 py-2 text-xs text-foreground/70">
+          {running
+            ? `${job?.status === "pending" ? "Queued for" : "Writing with"} ${job?.model}`
+            : `${version?.kind === "section" ? "Section rewritten by" : "Written by"} ${version?.model}`}
+        </p>
       )}
 
       <Banner

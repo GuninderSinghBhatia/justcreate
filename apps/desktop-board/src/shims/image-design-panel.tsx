@@ -5,7 +5,7 @@
  * While a job is open the section polls and shows the text as the model writes it.
  */
 import { useCallback, useEffect, useState } from "react";
-import { api } from "../api";
+import { api, rememberMarkdownModel, savedMarkdownModel } from "../api";
 
 interface Design {
   markdown: string;
@@ -17,10 +17,14 @@ interface Design {
 interface Job {
   status: string;
   partial?: string | null;
+  model?: string | null;
 }
 interface ImageInfo {
   design: Design | null;
   job: (Job & { kind: string }) | null;
+  generationModels: { id: string; label: string }[];
+  defaultModel: string | null;
+  designError: string | null;
 }
 
 const POLL_MS = 3000;
@@ -29,6 +33,7 @@ export function ImageDesignPanel({ referenceId }: { referenceId: string }) {
   const [info, setInfo] = useState<ImageInfo | null>(null);
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
+  const [model, setModel] = useState(savedMarkdownModel);
 
   const load = useCallback(async () => {
     try {
@@ -54,7 +59,10 @@ export function ImageDesignPanel({ referenceId }: { referenceId: string }) {
     setBusy(true);
     setStatus("");
     try {
-      await api(`/ui/api/images/${referenceId}/design`, { method: "POST", body: JSON.stringify({ fresh: !!info?.design }) });
+      await api(`/ui/api/images/${referenceId}/design`, {
+        method: "POST",
+        body: JSON.stringify({ fresh: !!info?.design, model }),
+      });
       await load();
     } catch (err) {
       setStatus(err instanceof Error ? err.message : "Couldn't start it");
@@ -93,12 +101,34 @@ export function ImageDesignPanel({ referenceId }: { referenceId: string }) {
         )}
       </div>
 
+      {info && (
+        <label className="flex min-w-0 items-center gap-2 text-xs">
+          <span className="shrink-0">Write with</span>
+          <select
+            className="min-w-0 flex-1 rounded-md border border-foreground/20 bg-background px-2 py-1.5"
+            value={model}
+            disabled={busy || !!writing || !!waiting}
+            onChange={(event) => {
+              setModel(event.target.value);
+              rememberMarkdownModel(event.target.value);
+            }}
+          >
+            <option value="">{info.defaultModel ? `Auto · ${info.defaultModel}` : "Auto · no model configured"}</option>
+            {model && !info.generationModels.some((option) => option.id === model) && (
+              <option value={model}>Selected model unavailable</option>
+            )}
+            {info.generationModels.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
+          </select>
+        </label>
+      )}
       {!info && !status && <p className="text-xs text-foreground/50">Loading…</p>}
       {waiting && <p className="text-xs text-foreground/60">Analysing this image first…</p>}
       {writing && (
         <>
           <p className="text-xs text-foreground/60">
-            {writing.status === "pending" ? "Waiting for the model…" : "The model is writing it (a few minutes on this PC)…"}
+            {writing.status === "pending"
+              ? (writing.model ? `Queued for ${writing.model}` : "Queued")
+              : (writing.model ? `Writing with ${writing.model}…` : "Writing DESIGN.md…")}
           </p>
           {writing.partial && <pre className={preClass}>{writing.partial}</pre>}
         </>
@@ -126,7 +156,9 @@ export function ImageDesignPanel({ referenceId }: { referenceId: string }) {
           A DESIGN.md for this image alone: its colours, fonts and layout, written by your model.
         </p>
       )}
-      {status && <p className="text-xs text-foreground/60">{status}</p>}
+      {(status || (!writing && info?.designError)) && (
+        <p role="status" className="text-xs text-foreground/70">{status || info?.designError}</p>
+      )}
     </section>
   );
 }

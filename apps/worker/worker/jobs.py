@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 import numpy as np
 from PIL import Image
 
-from . import chatgpt_plan, design, logs, measure, metrics, network, refine, reliability, vision
+from . import chatgpt_plan, design, generation, logs, measure, metrics, network, refine, reliability, vision
 from .cluster import (
     LEGACY_WEIGHTS,
     SIM_WEIGHTS,
@@ -191,9 +191,12 @@ class Worker:
         started = time.monotonic()
         try:
             params = job.get("params") or {}
-            personal = params.get("spec_provider") if job["kind"] == "spec" and self.settings.local_store else None
+            personal = params.get("spec_provider") if job["kind"] in ("spec", "design") and self.settings.local_store else None
             if personal == "chatgpt":
                 if not network.reachable("api.openai.com", 443):
+                    raise Defer(network.WAITING, network.WAIT_SECONDS)
+            elif personal == "anthropic":
+                if not network.reachable("api.anthropic.com", 443):
                     raise Defer(network.WAITING, network.WAIT_SECONDS)
             elif not personal and job["kind"] in ("spec", "design"):
                 self._need_network(job["kind"])
@@ -446,8 +449,10 @@ class Worker:
             return
         image, measured, context = loaded
         fresh = _fresh(params, reference_id)
+        route = generation.selected_route(self.settings, params)
         with fresh:
-            markdown, model, kind, fallback_from = design.write(self.settings, image, measured, context=context, progress=progress)
+            markdown, model, kind, fallback_from = design.write(self.settings, image, measured, context=context,
+                                                                progress=progress, route=route)
         self.db.insert("image_designs", {"reference_id": reference_id, "user_id": user_id, "markdown": markdown,
                                          "model": model, "kind": kind, "fallback_from": fallback_from,
                                          "updated_at": _now()}, upsert_on="reference_id")

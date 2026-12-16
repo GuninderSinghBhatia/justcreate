@@ -3,11 +3,12 @@ its server actions, answered by the desktop app."""
 
 import gzip
 import json
+from dataclasses import replace
 
 import pytest
 
 from test_local_pipeline import UI, capture, desktop_app, page  # noqa: F401 - desktop_app is a fixture
-from worker import ui_canvas
+from worker import chatgpt_plan, design, generation, llm, network, spec, ui_canvas
 
 TOK = {"X-JustCreate-Sync": "tok"}
 
@@ -117,6 +118,45 @@ def test_upload_saves_an_image_on_the_open_board(desktop_app):
     assert ref["title"] == "Dropped" and ref["imageUrl"] == f"/ui/img/{ref['id']}"
     assert [r["id"] for r in client.get(f"/ui/api/canvas?board={other}", headers=UI).json()["references"]] == [ref["id"]]
     assert client.post("/ui/api/upload", content=b"not an image", headers=UI).status_code == 400
+
+
+def test_model_choices_reach_the_writer_and_saved_documents_show_it(desktop_app, monkeypatch):
+    app, client = desktop_app
+    image = client.post("/sync", json=capture(page()), headers=TOK).json()["image_id"]
+    worker = app.state.pipeline.worker
+    worker.run_due()  # analyse without external credentials
+    settings = replace(app.state.settings, anthropic_api_key="test-key")
+    app.state.settings = settings
+    app.state.pipeline.use(settings)
+    board = client.get("/ui/api/canvas", headers=UI).json()["board"]["id"]
+    monkeypatch.setattr(chatgpt_plan, "profile", lambda home: {
+        "connected": True, "account": "test-account", "models": [{"id": "gpt-test", "label": "GPT Test"}],
+    })
+    monkeypatch.setattr(generation, "_claude_models", lambda key, period: (("claude-test", "Claude Test"),))
+    monkeypatch.setattr(network, "reachable", lambda *args: True)
+
+    def write_image(settings, task, system, text, schema, images, *, route, on_text):
+        assert route == llm.Route("chatgpt", "gpt-test", "test-account") and images
+        return design.DesignDoc(markdown="# Reference")
+
+    def write_spec(settings, task, system, text, schema, *, route, **kwargs):
+        assert route == llm.Route("anthropic", "claude-test")
+        return schema(**{key: "Guidance" for key in schema.model_fields})
+
+    monkeypatch.setattr(llm, "structured", write_image)
+    monkeypatch.setattr(spec, "structured", write_spec)
+    path = f"/ui/api/images/{image}"
+    image_page = client.get(path, headers=UI).json()
+    spec_page = client.get("/ui/api/spec-page", headers=UI).json()
+    assert {o["id"] for o in image_page["generationModels"]} == {"chatgpt:gpt-test", "anthropic:claude-test"}
+    assert spec_page["generationModels"] == image_page["generationModels"]
+    assert client.post(f"{path}/design", json={"model": "chatgpt:unknown"}, headers=UI).status_code == 400
+    assert client.post(f"{path}/design", json={"model": "chatgpt:gpt-test"}, headers=UI).json()["status"] == "queued"
+    assert client.get(path, headers=UI).json()["job"]["model"] == "gpt-test"
+    assert act(client, "generateSpec", board, [], None, False, "anthropic:claude-test").json() == {"ok": "queued"}
+    worker.run_due()
+    assert client.get(path, headers=UI).json()["design"]["model"] == "gpt-test"
+    assert client.get("/ui/api/spec-page", headers=UI).json()["version"]["model"] == "claude-test"
 
 
 def test_board_page_needs_the_session_and_stays_inside_its_folder(desktop_app, tmp_path, monkeypatch):

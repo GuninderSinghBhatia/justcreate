@@ -35,7 +35,8 @@ from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
-from . import llm
+from . import chatgpt_plan, design as image_design, generation, llm
+from .config import Settings
 from .localdb import LOCAL_USER, LocalDB
 from .queue import PRIORITY_USER, QueueFull
 from .store import NotFound
@@ -46,7 +47,7 @@ LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}  # as worker/ui.py
 
 
 def mount(app: Any, *, store, queue, signed_in: Callable[[Request], None], cookie_ok: Callable[[Request], bool],
-          headers: dict, wake: Callable[[], None] | None = None, events=None,
+          headers: dict, model_settings: Callable[[], Settings], wake: Callable[[], None] | None = None, events=None,
           keepalive: float = EVENTS_KEEPALIVE) -> None:
     db = LocalDB(store)
 
@@ -188,6 +189,16 @@ def mount(app: Any, *, store, queue, signed_in: Callable[[Request], None], cooki
                                           "select": "caption,summary,tags,mood,palette,fonts,model_version,observed,inferred"})
         a = analysis[0] if analysis else None
         design = db.select("image_designs", {"reference_id": f"eq.{image_id}", "select": "markdown,model,kind,fallback_from,updated_at", "limit": "1"})
+        settings = model_settings()
+        _, models = generation.catalog(settings, store.home)
+        default_routes = image_design.routes(settings)
+        job = _open_job(queue, "design", image_id) or _open_job(queue, "analyze", image_id)
+        error = None
+        if not job:
+            latest = max((j for j in queue.recent(100) if j["kind"] == "design" and j["reference_id"] == image_id),
+                         key=lambda j: j["created_at"], default=None)
+            if latest and latest["status"] == "failed":
+                error = latest.get("error")
         return {
             "image": {k: i.get(k) for k in ("id", "board_id", "page_title", "page_url", "source_url", "alt_text", "width",
                                              "height", "created_at")},
@@ -197,7 +208,10 @@ def mount(app: Any, *, store, queue, signed_in: Callable[[Request], None], cooki
                 "styles": (a.get("inferred") or {}).get("styles") or [],
             },
             "design": design[0] if design else None,
-            "job": _open_job(queue, "design", image_id) or _open_job(queue, "analyze", image_id),
+            "generationModels": models,
+            "defaultModel": default_routes[0].model if default_routes else None,
+            "job": job,
+            "designError": error,
         }
 
     @app.post("/ui/api/images/{image_id}/move")
@@ -222,6 +236,12 @@ def mount(app: Any, *, store, queue, signed_in: Callable[[Request], None], cooki
         body = await _body(request)
         image_or_404(image_id)
         params = {"fresh": True, "nonce": str(time.time())} if body.get("fresh") else {}
+        try:
+            from .ui import _thread
+
+            params.update(await _thread(generation.params, model_settings(), store.home, body.get("model")))
+        except chatgpt_plan.PlanError as err:
+            raise HTTPException(400, str(err)) from err
         return enqueue("design", reference_id=image_id, params=params)
 
     @app.get("/ui/img/{image_id}")
@@ -321,7 +341,8 @@ def _open_job(queue, kind: str, reference_id: str) -> dict | None:
         return None
     for j in queue.recent(100):
         if j["kind"] == kind and j["reference_id"] == reference_id and j["status"] in ("pending", "running"):
-            return {"id": j["id"], "kind": kind, "status": j["status"], "partial": j.get("partial")}
+            return {"id": j["id"], "kind": kind, "status": j["status"], "partial": j.get("partial"),
+                    "model": (j.get("params") or {}).get("spec_model")}
     return None
 
 

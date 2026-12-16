@@ -24,7 +24,7 @@ from PIL import Image
 from pydantic import BaseModel, Field, create_model
 from sklearn.cluster import KMeans
 
-from . import cache, chatgpt_plan, measure, metrics
+from . import cache, generation, measure, metrics
 from .config import Settings
 from .db import Supabase, in_list, owned_path
 from .llm import THINK, UNTRUSTED_RULE, Route, prompt_budget, routes, structured, untrusted
@@ -216,16 +216,19 @@ def _run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str,
     board = load_board(db, user_id, board_id, params.get("cluster_ids") or [], scope)
     if not board.refs:
         raise RuntimeError("this cluster has no references" if scope else "board has no references")
-    selected = params.get("spec_provider") if settings.local_store else None
-    route = None
-    if selected == "chatgpt":
-        route = Route("chatgpt", params["spec_model"], params["spec_account"])
-    elif selected:
-        raise chatgpt_plan.PlanError("Choose an available model and queue generation again.")
+    route = generation.selected_route(settings, params)
+    writer: Route | None = None
+
     def write(call):
+        def record(candidate: Route):
+            nonlocal writer
+            result = call(candidate)
+            writer = candidate
+            return result
+
         if route:
-            return call(route), route.model, None, None
-        return _with_fallback(settings, call)
+            return record(route), route.model, None, None
+        return _with_fallback(settings, record)
 
     section = params.get("section")
     if section:
@@ -250,7 +253,7 @@ def _run_spec_job(settings: Settings, db: Supabase, user_id: str, board_id: str,
     save_version(db, user_id, board_id, markdown, kind, {
         **extra, **({"job_id": job_id} if job_id else {}), **({"cluster_id": scope} if scope else {}), "model": model, "cluster_ids": params.get("cluster_ids") or [],
         "cited": sorted({board.long[s] for s in CITE.findall(markdown) if s in board.long}),
-        **({"provider": route.provider} if route else {}),
+        **({"provider": writer.provider} if writer else {}),
     })
 
 

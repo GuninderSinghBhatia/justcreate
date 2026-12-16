@@ -4,6 +4,24 @@
  */
 export const UI_HEADER = { "X-JustCreate-UI": "1" } as const;
 
+const MODEL_KEY = "justcreate:markdown-model";
+
+export function savedMarkdownModel(): string {
+  try {
+    return localStorage.getItem(MODEL_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function rememberMarkdownModel(model: string) {
+  try {
+    localStorage.setItem(MODEL_KEY, model);
+  } catch {
+    // The editor still keeps the selection for this visit.
+  }
+}
+
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(path, {
     ...init,

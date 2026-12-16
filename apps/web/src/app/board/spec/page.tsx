@@ -8,7 +8,7 @@ import { SpecEditor, type CitedRef } from "./spec-editor";
 export const instant = false;
 
 type RefRow = { id: string; title: string | null; source_url: string | null; page_url: string | null; thumbnail_path: string | null };
-type Sources = { cluster_id?: string; fallback_reason?: string };
+type Sources = { cluster_id?: string; fallback_reason?: string; model?: string };
 
 /**
  * A cluster's design.md (`?c=<cluster id>`; without one, the first cluster that has a document, else
@@ -97,7 +97,7 @@ export default async function SpecPage({ searchParams }: PageProps<"/board/spec"
         scope={scopeCluster ? clusterList.find((x) => x.id === scopeCluster.id)! : null}
         referenceCount={scopeCluster ? (scopeCluster.members as unknown[]).length : references.length}
         markdown={doc?.markdown ?? ""}
-        version={current ? { version: current.version, kind: current.kind, createdAt: current.created_at } : null}
+        version={current ? { version: current.version, kind: current.kind, createdAt: current.created_at, model: sources.model } : null}
         fallbackReason={current?.kind === "draft" ? (sources.fallback_reason ?? null) : null}
         versions={versions.map((s) => ({ version: s.version, kind: s.kind, createdAt: s.created_at }))}
         clusters={clusterList}

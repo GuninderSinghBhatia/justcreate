@@ -38,6 +38,12 @@ FALLBACK_SYSTEM = (
     "Reply with the markdown document in the `markdown` field: YAML front matter between --- lines, then the "
     "sections as ## headings. " + llm.UNTRUSTED_RULE
 )
+SELECTED_SYSTEM = (
+    "You write a design brief from one visual reference. Describe the focal point and the specific choices in "
+    "composition, typography and imagery that create its character. For a standalone artwork, describe the medium "
+    "and technique. Every recommendation needs a visible cue. Keep the requested YAML and section format, "
+    "and return the document in the markdown field. " + llm.UNTRUSTED_RULE
+)
 
 
 class DesignDoc(BaseModel):
@@ -78,10 +84,24 @@ def routes(settings: Settings) -> list[Route]:
 
 
 def write(settings: Settings, image: Image.Image | None, measured: Measured | dict | None, *,
-          context: dict | None = None, progress: Callable[[str], None] | None = None) -> Written:
+          context: dict | None = None, progress: Callable[[str], None] | None = None,
+          route: Route | None = None) -> Written:
     """kind "generated" from a model, "draft" from the measured values only."""
     text = prompt(measured, context)
     picture = model_image(image) if image is not None else None
+    if route:
+        prompt_text = f"{text}\n\n{_context(context)}".strip()
+        on_text = None
+        if progress:
+            from .spec import partial_fields
+
+            def on_text(raw: str) -> None:
+                if partial := partial_fields(raw, ["markdown"]).get("markdown"):
+                    progress(partial)
+
+        out = llm.structured(settings, TASK, SELECTED_SYSTEM, prompt_text, DesignDoc,
+                             [picture] if picture is not None else None, route=route, on_text=on_text).markdown
+        return Written(clean(out, measured), route.model, "generated")
     failed: str | None = None
     for route in routes(settings):
         try:

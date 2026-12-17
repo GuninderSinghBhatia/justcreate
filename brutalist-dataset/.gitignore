@@ -1,0 +1,5 @@
+# Dataset, crawl output, screenshots, state and cost logs: private, never committed
+data/
+.venv/
+__pycache__/
+.pytest_cache/

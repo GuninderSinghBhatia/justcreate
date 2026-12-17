@@ -1,0 +1,71 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JustCreate · Design review</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f5f4ee;color:#20221d;font:15px/1.45 system-ui,sans-serif}
+header,nav,.line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{background:#1d211f;color:#fff;padding:16px 3vw}header b{letter-spacing:-1px;font-size:21px;margin-right:auto}
+button,select,textarea{font:inherit;color:inherit;background:transparent;border:1px solid #888;border-radius:5px;padding:7px 11px}
+button,select{cursor:pointer}button:hover,button.active{color:#191c18;background:#c2f889;border-color:#ace368}
+main{margin:22px 3vw}h1{font-size:clamp(20px,2vw,32px);line-height:1.2;max-width:1100px;letter-spacing:-.03em;white-space:pre-line;margin:18px 0}
+nav{justify-content:space-between}#cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(275px,100%),1fr));gap:16px}
+article{border-top:3px solid #20221d;min-width:0;padding:12px 0}article.chosen{border-color:#267942}
+.line b{margin-right:auto}.frame{height:clamp(300px,46vh,660px);overflow:auto;background:#deded7;margin:12px 0;border:1px solid #ccc}
+img{width:100%;display:block;margin:auto;cursor:zoom-in}img.phone{max-width:390px}
+pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;padding:16px;font:13px/1.6 Consolas,monospace;background:#1d211f;color:#fff}
+label{display:flex;justify-content:space-between;align-items:center;margin:6px 0}label select{padding:3px 10px}
+textarea{width:100%;background:white;resize:vertical}details{margin:12px 0}summary{cursor:pointer}small{color:#555}
+dialog{width:96vw;height:95vh;border:0;overflow:auto;padding:0}dialog button{position:sticky;top:0;background:#fff}
+table{border-collapse:collapse;width:100%;text-align:left}td,th{padding:9px;border-bottom:1px solid #ccc}
+#stats{overflow:auto;background:white;padding:12px;margin:16px 0}#stats[hidden]{display:none}
+@media(min-width:1080px) and (max-width:1225px){#cards:has(article:nth-child(4)){grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(min-width:1226px){#cards:has(article:nth-child(4)){grid-template-columns:repeat(4,minmax(0,1fr))}}
+</style><header><b>JustCreate / Design review</b><span id="count"></span><button id="blind">Reveal models</button><button id="save">Export ratings</button></header>
+<main><nav><div class="line"><button id="prev">←</button><select aria-label="Prompt" id="prompt"></select><button id="next">→</button></div>
+<div class="line"><button id="desktop">Desktop</button><button id="mobile">Mobile</button><button id="code">HTML</button></div></nav>
+<div id="stats" hidden></div><h1 id="brief"></h1>
+<details><summary>How to judge the designs</summary>Score each dimension from 1 (poor) to 5 (excellent). For originality, look for a visual idea specific to the subject. For hierarchy, check what you notice first and what you read next. For usability, judge legibility at both widths. For brief fit, check the actual content. Screenshots do not confirm working interactions. Compare at least 20 per checkpoint before drawing conclusions. Diagnostics flag possible shortcuts such as alerts and placeholder links for inspection. Ratings are stored in this browser. Export them for a portable copy.</details>
+<section id="cards"></section></main><dialog id="zoom"><button onclick="this.parentElement.close()">Close</button><img alt="Enlarged screenshot" id="large"></dialog>
+<script>
+const {rows,summary}=/*RESULTS*/;
+const $=id=>document.getElementById(id), make=(tag,text)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;return e};
+const keys=[...new Set(rows.map(r=>r.case.id+' / '+(r.sample+1)))].sort((a,b)=>(a.startsWith('c')?0:1)-(b.startsWith('c')?0:1)||a.localeCompare(b));
+const storeKey='jc-eval-v1';let ratings={};try{ratings=JSON.parse(localStorage.getItem(storeKey)||'{}')}catch{}
+let i=0,view='desktop',blind=true;
+const dims=['Originality','Hierarchy','Usability','Brief fit'];
+const hash=s=>[...s].reduce((a,c)=>Math.imul(a^c.charCodeAt(0),16777619)>>>0,2166136261);
+keys.forEach((k,n)=>$('prompt').add(new Option(k,n)));
+function save(){try{localStorage.setItem(storeKey,JSON.stringify(ratings))}catch{$('count').textContent='Export to keep scores'}}
+function stats(){
+ const wrap=$('stats');wrap.hidden=blind;wrap.replaceChildren();if(blind)return;
+ const t=make('table'),head=t.insertRow();['Run','Clean','Rule score','Keyword hits','Layout distance','Repeat distance','Originality','Wins'].forEach(x=>head.append(make('th',x)));
+ for(const [name,s] of Object.entries(summary)){
+ const group=rows.filter(r=>r.mode===name),vals=group.map(r=>+ratings[r.shot]?.Originality).filter(Boolean);
+ const line=t.insertRow();[name,s.clean+'/'+s.count,s.score.toFixed(1),s.coverage==null?'—':Math.round(s.coverage*100)+'%',s.between_distance??'—',s.repeat_distance??'—',vals.length?(vals.reduce((a,b)=>a+b)/vals.length).toFixed(1)+' / 5':'Unrated',group.filter(r=>ratings[r.shot]?.winner).length].forEach(x=>line.insertCell().textContent=x)
+ }wrap.append(t,make('small','Automated columns use the first sample per brief. Concept uses two hand-directed briefs only. Ratings include repeats. Style is a rule score. Larger distances mean less visual similarity. Neither measures design quality. A dash means insufficient comparisons.'))
+}
+function draw(){
+ const group=rows.filter(r=>r.case.id+' / '+(r.sample+1)===keys[i]).sort((a,b)=>hash(a.shot)-hash(b.shot));
+ $('prompt').selectedIndex=i;$('brief').textContent=group[0].case.brief;$('cards').replaceChildren();
+ $('count').textContent=(i+1)+' of '+keys.length;$('blind').textContent=blind?'Reveal models':'Blind review';
+ for(const v of ['desktop','mobile','code'])$(v).classList.toggle('active',v===view);
+ group.forEach((r,j)=>{
+ const rating=ratings[r.shot]??={};const card=make('article'),top=make('div');top.className='line';card.classList.toggle('chosen',!!rating.winner);
+ const win=make('button',rating.winner?'Winner ✓':'Pick winner');win.classList.toggle('active',!!rating.winner);
+ win.onclick=()=>{let value=!rating.winner;for(const item of group)ratings[item.shot].winner=false;rating.winner=value;save();draw()};
+ top.append(make('b',blind?'Option '+String.fromCharCode(65+j):({base:'Plain',fewshot:'Two examples',directed:'Art direction',concept:'Custom composition',tuned:'Tuned',current:'Current app'}[r.mode]||r.mode)+' · '+r.model),win);
+ const frame=make('div');frame.className='frame';
+ if(view==='code')frame.append(make('pre',r.raw));else{
+ const img=make('img');img.alt='Rendered '+view+' page';img.className=view==='mobile'?'phone':'';
+ img.src='shots/'+r.shot+'/'+(view==='desktop'?'desktop_1440':'mobile_390')+'.png';
+ img.onclick=()=>{$('large').src=img.src;$('large').className=img.className;$('zoom').showModal()};frame.append(img)}
+ card.append(top,frame);
+ for(const d of dims){const label=make('label',d),sel=make('select');sel.add(new Option('Unrated',''));for(let n=1;n<6;n++)sel.add(new Option(n,n));sel.value=rating[d]||'';sel.onchange=()=>{rating[d]=sel.value;save();stats()};label.append(sel);card.append(label)}
+ const note=make('textarea');note.placeholder='What would you keep or change?';note.value=rating.notes||'';note.oninput=()=>{rating.notes=note.value;save()};card.append(note);
+ const detail=make('details');detail.append(make('summary','Diagnostics'),make('pre',JSON.stringify({errors:r.errors,reviewCues:r.cues,missingKeywords:r.missing,styleCue:r.style_hint,scanner:r.score,softUI:r.soft,nearestCode:r.nearest,overlap:r.copy,closestTrainingImages:r.visual,similarPrompt:r.similar_to,similarity:r.similarity,tokens:r.tokens,seconds:r.seconds},null,2)));
+ card.append(detail);$('cards').append(card)
+ });stats()
+}
+$('prompt').onchange=e=>{i=+e.target.value;draw()};$('next').onclick=()=>{i=(i+1)%keys.length;draw()};$('prev').onclick=()=>{i=(i+keys.length-1)%keys.length;draw()};
+$('blind').onclick=()=>{blind=!blind;draw()};for(const v of ['desktop','mobile','code'])$(v).onclick=()=>{view=v;draw()};
+$('save').onclick=()=>{const a=make('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(rows.map(r=>({id:r.case.id,mode:r.mode,model:r.model,sample:r.sample,shot:r.shot,...ratings[r.shot]})),null,2)],{type:'application/json'}));a.download='ratings.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
+draw()
+</script></html>

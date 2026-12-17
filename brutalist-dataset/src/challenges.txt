@@ -1,0 +1,36 @@
+raw-html|A neighbourhood seed exchange as a handwritten inventory. Show seeds, a swap date and pickup instructions.|seed,swap,pickup
+raw-html|Make a no-frills pirate radio log with a frequency, schedule and request link.|fm/frequency,schedule/request,request
+raw-html|A page for a tiny repair shop with opening hours, prices and a contact link. Think receipt paper.|hours,price/cost,contact/email
+raw-html|Publish an annotated archive of lost umbrellas, with dates, descriptions and a claim link.|umbrella,claim
+raw-html|Design an online public notice for a bridge closure with dates, detour and accessibility notes.|bridge,detour,access
+raw-html|An old web directory of walking clubs, each with a route, distance and meeting place.|route,km/miles,meet
+mono-terminal|A station board for a night ferry. Include destinations, departures, delays and a live clock.|ferry,delay,departure/depart
+mono-terminal|A single-screen weather instrument for a rooftop garden. Include wind, humidity and rain.|wind,humidity,rain
+mono-terminal|Build a sampler for field recordings with track durations, play buttons and location codes.|play,track/location
+mono-terminal|A compact keyboard-driven logbook for amateur astronomers with coordinates, dates and filters.|filter,coordinates/declination
+mono-terminal|Design a command-line cookbook with ingredient quantities and numbered steps for soup.|soup,ingredients,step/method
+mono-terminal|An incident console showing uptime, a timeline and affected services. Use text symbols to indicate severity.|uptime,service,timeline/incident
+neo-brutalist|Sell three handmade bicycle bells with individual prices and an add to cart action. Give each bell a distinct shape.|bell,cart/basket
+neo-brutalist|A community print fair ticket booth with dates, ticket tiers and venue. Use a torn ticket motif.|ticket,venue/location
+neo-brutalist|Create a typographic sticker maker with a text input, color controls and a preview.|preview,color/colour
+neo-brutalist|A poster for a local wrestling league with a fight lineup and a ticket link. Let two names collide.|ticket,versus/vs/lineup
+neo-brutalist|A loud bakery preorder form with loaf quantities, pickup time and a total. Make the price label the focal point.|loaf/bread,pickup,total
+neo-brutalist|A toy lending library with availability, age bands and reserve buttons. Take inspiration from a stamp collection.|reserve,age,available/borrow
+swiss-grid|Design a dance festival timetable. Use scale and alignment to separate stage, time and performer.|stage,festival/dance
+swiss-grid|A modular type specimen with a size slider, alphabet and licensing information.|size,license/licensing
+swiss-grid|A transit museum index arranged by line number, decade and vehicle type. Include a search box.|line,search
+swiss-grid|Design a photography contact sheet with numbered frames, film stock and captions.|film,frame
+swiss-grid|Build a public budget report with proportional bars, totals and category labels. Make numbers lead the page.|total,budget
+swiss-grid|A furniture collection arranged like architectural drawings with dimensions, materials and prices.|cm/mm,material/wood/steel
+anti-design|An experimental zine launch as a photocopied wall. Overlap scraps of type but keep the date and order link readable.|order,zine/issue
+anti-design|Design a skate video premiere with skewed credits, a screening time and a watch button.|watch,credit/film
+anti-design|A chaotic lost-and-found desk with overlapping labels, a claim form and a way to browse objects.|claim,lost/found
+anti-design|Build a mixtape cover that doubles as an audio player with a track list and play control.|play,track
+anti-design|A surreal plant adoption page with floating cutouts, species labels and adoption buttons.|adopt,plant/species
+anti-design|A web exhibition about broken navigation. Scatter room links across the screen and provide a home link.|room,home
+editorial-brutal|Design a broadsheet for independent cinema with a lead review, screening times and bylines.|review,screening
+editorial-brutal|A dense literary journal contents page with issue number, authors, essays and subscription details.|issue,essay,subscribe/subscription
+editorial-brutal|Publish a long interview with a ceramicist. Use alternating speaker initials, a pull quote and footnotes.|interview,notes
+editorial-brutal|A city council newspaper with meeting minutes, motions, vote counts and an archive.|minutes,vote,archive
+editorial-brutal|A bilingual cookbook spread with parallel columns, ingredients and annotations.|ingredients,notes
+editorial-brutal|An architecture criticism journal with a sharp masthead, lead article and a book review section.|book,review

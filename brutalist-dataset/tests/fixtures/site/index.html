@@ -1,0 +1,20 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Fixture Brutal</title>
+<link rel="stylesheet" href="css/main.css">
+<link rel="stylesheet" href="http://localhost:__PORT__/css/cross.css">
+<style>h1 { border: 3px solid #000; }</style>
+</head>
+<body>
+<h1>FIXTURE</h1>
+<p>Plain text body for the fixture page, long enough to count as visible text.</p>
+<form>Search <input name="childNodes"></form>
+<script>
+  const s = document.createElement('style');
+  document.head.appendChild(s);
+  s.sheet.insertRule('.injected { color: red; }');
+</script>
+</body>
+</html>
